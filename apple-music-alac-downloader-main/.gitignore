@@ -1,0 +1,11 @@
+# 白名单：只跟踪源码/脚本（大文件、凭据、备份、工具目录不入库）
+*
+!.gitignore
+!agent.js
+!go.mod
+!go.sum
+!main.go
+!song.go
+!start.bat
+!README.md
+!_avd-agent.py

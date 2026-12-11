@@ -1,0 +1,14 @@
+# 交接文档不入库（规则：中型+项目写 HANDOFF，但不进 git）
+HANDOFF.md
+
+# 本地状态
+config.json
+config.yaml
+config.yaml.bak
+renames.json
+aliases.json
+__pycache__/
+reports/
+backups/
+manual/
+cache/

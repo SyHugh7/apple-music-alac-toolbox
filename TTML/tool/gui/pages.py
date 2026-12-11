@@ -1,0 +1,777 @@
+"""pages.py — 三个功能页：歌词 / 封面 / 元数据。"""
+from __future__ import annotations
+
+import json
+import queue
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+import lyrics_core as core
+
+from musiclib import actions
+from musiclib import config as C
+from musiclib import cover as COV
+from musiclib import job as J
+from musiclib import lyrics as L
+from musiclib import meta as META
+
+COLUMNS = {
+    "lyrics": (("title", "标题", 320), ("artist", "艺术家", 180),
+               ("dur", "时长", 60), ("lrc", "LRC", 60), ("ttml", "TTML", 60),
+               ("state", "状态", 220)),
+    "cover": (("title", "标题", 320), ("artist", "艺术家", 180),
+              ("cover", "封面", 70), ("state", "状态", 220)),
+    "meta": (("title", "标题", 300), ("artist", "艺术家", 170),
+             ("album", "专辑", 300), ("date", "日期", 90),
+             ("cover", "封面", 60), ("state", "状态", 220)),
+}
+
+
+class BasePage(ttk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master, padding=8)
+        self.app = app
+        self.cfg = app.cfg
+        self.songs: list = []
+        self.iid_of: dict[int, str] = {}
+        self.busy = False
+
+    def log(self, msg: str):
+        self.app.log(msg)
+
+    def make_tree(self, parent, kind: str) -> ttk.Treeview:
+        cols = COLUMNS[kind]
+        wrap = ttk.Frame(parent)
+        wrap.pack(fill="both", expand=True, pady=(4, 4))
+        tree = ttk.Treeview(wrap, columns=[c[0] for c in cols], show="headings",
+                            selectmode="extended")
+        for key, label, width in cols:
+            tree.heading(key, text=label)
+            tree.column(key, width=width, anchor="w" if key in ("title", "artist", "album", "state")
+                        else "center", stretch=key in ("title", "artist", "album", "state"))
+        vs = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vs.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        tree.tag_configure("done", background="#eafaef")
+        tree.tag_configure("warn", background="#fff6d5")
+        tree.tag_configure("fail", background="#fff3e0")
+        return tree
+
+    def fill_tree(self, rows: list[tuple]) -> None:
+        self.tree.delete(*self.tree.get_children())
+        self.iid_of.clear()
+        for song, values in rows:
+            iid = self.tree.insert("", "end", values=values)
+            self.iid_of[id(song)] = iid
+
+    def selected(self) -> list:
+        iids = set(self.tree.selection())
+        out = []
+        for s in self.songs:
+            if self.iid_of.get(id(s)) in iids:
+                out.append(s)
+        return out
+
+    def set_row(self, song, values: tuple, tag: str = ""):
+        def _do():
+            iid = self.iid_of.get(id(song))
+            if not iid:
+                return
+            self.tree.item(iid, values=values, tags=(tag,) if tag else ())
+        self.app.call_in_main(_do)
+
+    def begin_task(self, what: str = "任务") -> bool:
+        if self.busy or getattr(self.app, "busy", False):
+            self.log(f"正在{what}中（检索/确认窗口），请等当前任务结束")
+            return False
+        self.busy = True
+        self.app.busy = True
+        return True
+
+    def end_task(self):
+        self.busy = False
+        self.app.busy = False
+
+    def task_error(self, e):
+        self.end_task()
+        self.log(f"任务失败: {e}")
+
+    def start_pipeline(self, songs, retrieve, process, what: str = "批量处理"):
+        """边检索边出确认窗口：检索线程继续跑，主线程逐个处理已就绪的歌。"""
+        if not self.begin_task(what):
+            return
+        self.app.stop_flag = False
+        self._pipe_q: queue.Queue = queue.Queue()
+        self._pipe_process = process
+        self._pipe_n = len(songs)
+        self._pipe_confirming = False
+        self.pbar.configure(maximum=max(1, len(songs)), value=0)
+        self.log(f"开始 {len(songs)} 首：检索到一首就弹一首，确认时后台继续检索后面的…")
+        self.app.async_run(lambda: self._pipe_worker(songs, retrieve),
+                           done=lambda _r: None, err=self.task_error)
+        self.after(80, self._pipe_poll)
+
+    def _pipe_worker(self, songs, retrieve):
+        for i, song in enumerate(songs, 1):
+            if self.app.stop_flag:
+                break
+            self.app.call_in_main(lambda v=i: self.pbar.configure(value=v))
+            self.log(f"[检索 {i}/{len(songs)}] {song.title} — {song.artist}")
+            try:
+                bundle = retrieve(song)
+            except Exception as e:                   # noqa: BLE001
+                self.log(f"    检索失败: {e}")
+                bundle = None
+            if self.app.stop_flag:
+                break
+            self._pipe_q.put((i, song, bundle))
+        self._pipe_q.put(None)
+
+    def _pipe_poll(self):
+        if not self.busy or not getattr(self, "_pipe_q", None):
+            return
+        if self.app.stop_flag and not self._pipe_confirming:
+            self.end_task()
+            self.refresh()
+            return
+        if self._pipe_confirming:
+            self.after(100, self._pipe_poll)
+            return
+        try:
+            item = self._pipe_q.get_nowait()
+        except queue.Empty:
+            self.after(100, self._pipe_poll)
+            return
+        if item is None:
+            self.end_task()
+            self.refresh()
+            return
+        i, song, bundle = item
+        self._pipe_confirming = True
+        try:
+            self.log(f"[确认 {i}/{self._pipe_n}] {song.title} — {song.artist}")
+            if bundle is None:
+                self.log("    这首歌检索失败，跳过")
+            else:
+                self._pipe_process(song, bundle)
+            self.app.call_in_main(lambda v=i: self.pbar.configure(value=v))
+        except Exception as e:                       # noqa: BLE001
+            self.log(f"    处理失败: {e}")
+        finally:
+            self._pipe_confirming = False
+            self.after(30, self._pipe_poll)
+
+    def root_dir(self, default_key: str = "music_roots") -> Path:
+        var = getattr(self, "root_var", None)
+        raw = var.get().strip() if var is not None else ""
+        if raw:
+            return Path(raw.split(";")[0].strip())
+        roots = self.cfg["paths"].get(default_key) or self.cfg["paths"].get("music_roots") or []
+        return Path(roots[0]) if roots else Path.home()
+
+
+# ------------------------------------------------------------------ 歌词
+class LyricsPage(BasePage):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        self._build()
+
+    def _build(self):
+        bar = ttk.Frame(self)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="目录").pack(side="left")
+        self.root_var = tk.StringVar(value=(self.cfg["paths"].get("music_roots") or [""])[0])
+        ttk.Entry(bar, textvariable=self.root_var, width=58).pack(side="left", padx=4)
+        ttk.Button(bar, text="浏览…", command=self.browse).pack(side="left")
+        ttk.Button(bar, text="扫描", command=self.scan).pack(side="left", padx=6)
+        self.count_var = tk.StringVar(value="未扫描")
+        ttk.Label(bar, textvariable=self.count_var).pack(side="left", padx=8)
+
+        fbar = ttk.Frame(self)
+        fbar.pack(fill="x", pady=4)
+        self.f_missing = tk.BooleanVar(value=True)
+        self.f_have = tk.BooleanVar(value=True)
+        self.f_lrc_yes = tk.BooleanVar(value=True)
+        self.f_lrc_no = tk.BooleanVar(value=True)
+        for text, var in (("缺 TTML", self.f_missing), ("有 TTML", self.f_have),
+                          ("有 LRC", self.f_lrc_yes), ("无 LRC", self.f_lrc_no)):
+            ttk.Checkbutton(fbar, text=text, variable=var, command=self.refresh).pack(side="left")
+        ttk.Label(fbar, text="关键字").pack(side="left", padx=(12, 2))
+        self.kw = tk.StringVar()
+        e = ttk.Entry(fbar, textvariable=self.kw, width=20)
+        e.pack(side="left")
+        e.bind("<KeyRelease>", lambda _e: self.refresh())
+        ttk.Button(fbar, text="全选", command=lambda: self.tree.selection_set(self.tree.get_children())).pack(
+            side="left", padx=(10, 2))
+        ttk.Button(fbar, text="只选缺 TTML", command=self.select_missing).pack(side="left")
+
+        self.tree = self.make_tree(self, "lyrics")
+
+        opt = ttk.LabelFrame(self, text="抓取选项", padding=6)
+        opt.pack(fill="x", pady=4)
+        self.src_vars = {}
+        for src, label in (("am", "Apple Music"), ("netease", "网易云"),
+                           ("qq", "QQ"), ("kugou", "酷狗"), ("amll", "AMLL")):
+            v = tk.BooleanVar(value=src in (self.cfg["sources"].get("ttml") or []))
+            self.src_vars[src] = v
+            ttk.Checkbutton(opt, text=label, variable=v).pack(side="left", padx=(0, 8))
+        self.var_lrc = tk.BooleanVar(value=bool(self.cfg["behavior"].get("write_lrc", True)))
+        self.var_ttml = tk.BooleanVar(value=bool(self.cfg["behavior"].get("write_ttml", True)))
+        ttk.Checkbutton(opt, text="写 .lrc", variable=self.var_lrc).pack(side="left", padx=(12, 4))
+        ttk.Checkbutton(opt, text="写 .ttml", variable=self.var_ttml).pack(side="left")
+        ttk.Label(opt, text="确认页").pack(side="left", padx=(16, 2))
+        self.var_confirm = tk.StringVar(value=self.cfg["behavior"].get("confirm", "always"))
+        ttk.Combobox(opt, textvariable=self.var_confirm, width=10, state="readonly",
+                     values=["always", "multiple", "manual"]).pack(side="left")
+        ttk.Button(opt, text="源排序…", command=self.app.open_priority).pack(side="right")
+        self.order_label = ttk.Label(opt, text="", foreground="#666")
+        self.order_label.pack(side="right", padx=8)
+        self.update_order_label()
+
+        beh = ttk.Frame(opt)
+        beh.pack(fill="x", pady=(6, 0))
+        ttk.Label(beh, text="对每首执行：").pack(side="left")
+        self.var_do_lyrics = tk.BooleanVar(value=True)
+        self.var_also_cover = tk.BooleanVar(value=False)
+        self.var_also_meta = tk.BooleanVar(value=False)
+        ttk.Checkbutton(beh, text="抓歌词", variable=self.var_do_lyrics).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(beh, text="补封面", variable=self.var_also_cover).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(beh, text="还原元数据", variable=self.var_also_meta).pack(side="left")
+
+        act = ttk.Frame(self)
+        act.pack(fill="x", pady=4)
+        ttk.Button(act, text="开始抓取（选中/全部）", command=self.start).pack(side="left")
+        ttk.Button(act, text="停止", command=self.stop).pack(side="left", padx=6)
+        ttk.Button(act, text="换候选…", command=self.pick).pack(side="left", padx=6)
+        self.pbar = ttk.Progressbar(act, mode="determinate", length=240)
+        self.pbar.pack(side="right")
+
+    def update_order_label(self):
+        order = list(self.cfg["sources"].get("ttml") or [])
+        self.order_label.configure(text=("顺序：" + " → ".join(order)) if order else "顺序：-")
+
+    def browse(self):
+        d = filedialog.askdirectory(initialdir=str(self.root_dir()))
+        if d:
+            self.root_var.set(d)
+
+    def set_root(self, d: str):
+        self.root_var.set(d)
+
+    def scan(self):
+        if not self.begin_task("扫描/抓取"):
+            return
+        root = Path(self.root_var.get())
+        out = Path(self.app.out_var.get()) if self.app.out_var.get() else None
+        self.app.async_run(lambda: core.scan(root, out),
+                           done=self._scan_done,
+                           err=self.task_error)
+
+    def _scan_done(self, songs):
+        self.end_task()
+        self._on_scanned(songs)
+
+    def _on_scanned(self, songs):
+        self.songs = songs
+        self.refresh()
+        self.log(f"扫描完成：{len(songs)} 首")
+
+    def _visible(self):
+        kw = self.kw.get().strip().lower()
+        miss, have = self.f_missing.get(), self.f_have.get()
+        ly, ln = self.f_lrc_yes.get(), self.f_lrc_no.get()
+        out = []
+        for s in self.songs:
+            has_ttml = bool(s.ttml and s.ttml.exists())
+            if miss or have:
+                if not ((miss and not has_ttml) or (have and has_ttml)):
+                    continue
+            if ly or ln:
+                has_lrc = bool(s.lrc and s.lrc.exists())
+                if not ((ly and has_lrc) or (ln and not has_lrc)):
+                    continue
+            if kw and kw not in (s.title + " " + s.artist).lower():
+                continue
+            out.append(s)
+        return out
+
+    def refresh(self):
+        rows = []
+        for s in self._visible():
+            has_lrc = bool(s.lrc and s.lrc.exists())
+            has_ttml = bool(s.ttml and s.ttml.exists())
+            rows.append((s, (s.title, s.artist, f"{s.duration / 1000:.0f}s",
+                             "✔" if has_lrc else "", "✔" if has_ttml else "",
+                             s.status)))
+        self.fill_tree(rows)
+        self.count_var.set(f"{len(rows)} / {len(self.songs)} 首")
+
+    def select_missing(self):
+        self.tree.selection_remove(*self.tree.selection())
+        for s in self.songs:
+            iid = self.iid_of.get(id(s))
+            if iid and not (s.ttml and s.ttml.exists()):
+                self.tree.selection_add(iid)
+
+    def stop(self):
+        self.app.stop_flag = True
+        self.log("收到停止请求…")
+
+    def _enabled_sources(self):
+        enabled = {s for s, v in self.src_vars.items() if v.get()}
+        order = [s for s in (self.cfg["sources"].get("ttml") or []) if s in enabled]
+        return order or list(enabled)
+
+    def _apply_opts(self):
+        b = self.app.cfg["behavior"]
+        b["write_lrc"] = self.var_lrc.get()
+        b["write_ttml"] = self.var_ttml.get()
+        b["confirm"] = self.var_confirm.get()
+
+    def start(self):
+        songs = self.selected() or self._visible()
+        if not songs:
+            messagebox.showinfo("提示", "没有可处理的歌")
+            return
+        self._apply_opts()
+        sources = self._enabled_sources()
+        confirm = self.var_confirm.get()
+        do_lyrics = self.var_do_lyrics.get()
+        also_cover = self.var_also_cover.get()
+        also_meta = self.var_also_meta.get()
+        if not do_lyrics and not (also_cover or also_meta):
+            messagebox.showinfo("提示", "至少勾选一项：抓歌词 / 补封面 / 还原元数据")
+            return
+        cfg = self.app.cfg
+        http = self.app.http
+
+        def retrieve(song):
+            bundle = {}
+            if do_lyrics:
+                bundle["lyrics"] = L.collect(
+                    song, cfg, http=http, sources=sources, log=self.log)
+            if also_cover:
+                bundle["covers"] = COV.find_covers(song, cfg, http, log=self.log)
+            if also_meta:
+                hits = META.collect_meta(song, cfg, http, log=self.log)
+                bundle["meta"] = META.build_fields(song, hits, cfg) if hits else []
+            return bundle
+
+        self.start_pipeline(
+            songs, retrieve,
+            lambda song, bundle: self._process_bundle(
+                song, bundle, do_lyrics, also_cover, also_meta, confirm),
+            "批量抓取")
+
+    def _process_bundle(self, song, bundle, do_lyrics, also_cover, also_meta, confirm):
+        status = ""
+        if do_lyrics:
+            entries = bundle.get("lyrics") or []
+            if not entries:
+                self.log("    没有歌词候选")
+                status = "没有歌词候选"
+            else:
+                job = J.build_lyrics_job(song, entries, self.app.cfg)
+                need = (confirm == "always"
+                        or (confirm == "multiple" and len(entries) > 2))
+                result = J.run_confirm(job, self.app.cfg) if need else {
+                    "action": "accept", "picks": job["defaults"]}
+                if result.get("action") != "accept":
+                    self.log("    已跳过歌词")
+                    status = "已跳过歌词"
+                else:
+                    ttml_e, lrc_e = J.select_entries(entries, result)
+                    flags = result.get("write") or {}
+                    written = L.write_lyrics(
+                        song, self.app.cfg, ttml_e, lrc_e, log=self.log,
+                        enabled=flags or None,
+                        translate=bool(flags.get("translate", True)))
+                    status = (f"{ttml_e.source if ttml_e else '-'} / "
+                              f"{lrc_e.source if lrc_e else '-'}")
+                    self.log(f"    ✓ {status} → "
+                             + ", ".join(p.name for p in written))
+        if also_cover:
+            entries = bundle.get("covers") or []
+            if not entries:
+                self.log("    没有封面候选")
+                status = (status + " 封面无候选").strip()
+            else:
+                actions.apply_cover(song, self.app.cfg, self.app.http,
+                                    log=self.log, entries=entries)
+                status = (status + " +封面").strip()
+        if also_meta:
+            fields = bundle.get("meta") or []
+            if not fields:
+                self.log("    没有元数据候选")
+                status = (status + " 元数据无候选").strip()
+            else:
+                actions.apply_meta_fields(song, self.app.cfg, fields, log=self.log)
+                status = (status + " +元数据").strip()
+        if status:
+            self.set_row(song, (song.title, song.artist,
+                                f"{song.duration / 1000:.0f}s",
+                                "", "", status), "done")
+
+    def pick(self):
+        songs = self.selected()
+        if len(songs) != 1:
+            messagebox.showinfo("换候选", "请只选中一首歌")
+            return
+        if not self.begin_task("换候选"):
+            return
+        song = songs[0]
+        self.app.async_run(
+            lambda: L.collect(song, self.app.cfg, http=self.app.http,
+                              sources=self._enabled_sources(), per_source=5, log=self.log),
+            done=lambda entries: self._pick_done(song, entries),
+            err=self.task_error)
+
+    def _pick_done(self, song, entries):
+        self.end_task()
+        if not entries:
+            messagebox.showinfo("换候选", "没有候选")
+            return
+        job = J.build_lyrics_job(song, entries, self.app.cfg)
+        result = J.run_confirm(job, self.app.cfg)
+        if result.get("action") != "accept":
+            return
+        ttml_e, lrc_e = J.select_entries(entries, result)
+        flags = result.get("write") or {}
+        written = L.write_lyrics(song, self.app.cfg, ttml_e, lrc_e,
+                                 log=self.log, force=True, enabled=flags or None,
+                                 translate=bool(flags.get("translate", True)))
+        self.log("已写入：" + ", ".join(str(p) for p in written))
+        self.refresh()
+
+
+# ------------------------------------------------------------------ 封面
+class CoverPage(BasePage):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        self._build()
+
+    def _build(self):
+        bar = ttk.Frame(self)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="目录").pack(side="left")
+        default = (self.cfg["paths"].get("lx_roots") or self.cfg["paths"].get("music_roots") or [""])[0]
+        self.root_var = tk.StringVar(value=default)
+        ttk.Entry(bar, textvariable=self.root_var, width=58).pack(side="left", padx=4)
+        ttk.Button(bar, text="浏览…", command=self.browse).pack(side="left")
+        ttk.Button(bar, text="扫描", command=self.scan).pack(side="left", padx=6)
+        self.count_var = tk.StringVar(value="未扫描")
+        ttk.Label(bar, textvariable=self.count_var).pack(side="left", padx=8)
+
+        fbar = ttk.Frame(self)
+        fbar.pack(fill="x", pady=4)
+        self.only_missing = tk.BooleanVar(value=True)
+        ttk.Checkbutton(fbar, text="只处理没有封面的（LX 下载的歌）", variable=self.only_missing,
+                        command=self.refresh).pack(side="left")
+        self.kw = tk.StringVar()
+        ttk.Label(fbar, text="关键字").pack(side="left", padx=(16, 2))
+        e = ttk.Entry(fbar, textvariable=self.kw, width=20)
+        e.pack(side="left")
+        e.bind("<KeyRelease>", lambda _e: self.refresh())
+        self.var_file = tk.BooleanVar(
+            value=bool((self.cfg.get("behavior") or {}).get("cover_file", False)))
+        ttk.Checkbutton(fbar, text="同时写封面文件（平铺目录用 <歌名>.cover.jpg）",
+                        variable=self.var_file).pack(side="left", padx=16)
+        self.var_auto = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fbar, text="自动选第一张（不弹确认）", variable=self.var_auto).pack(side="left")
+
+        self.tree = self.make_tree(self, "cover")
+
+        act = ttk.Frame(self)
+        act.pack(fill="x", pady=4)
+        ttk.Button(act, text="补全选中（逐首确认）", command=lambda: self.start(True)).pack(side="left")
+        ttk.Button(act, text="批量自动", command=lambda: self.start(False)).pack(side="left", padx=6)
+        ttk.Button(act, text="停止", command=lambda: setattr(self.app, "stop_flag", True)).pack(side="left")
+        ttk.Button(act, text="清理共用 cover.*", command=self.cleanup_covers).pack(side="left", padx=6)
+        self.pbar = ttk.Progressbar(act, mode="determinate", length=240)
+        self.pbar.pack(side="right")
+
+    def browse(self):
+        d = filedialog.askdirectory(initialdir=str(self.root_dir("lx_roots")))
+        if d:
+            self.root_var.set(d)
+
+    def scan(self):
+        if not self.begin_task("扫描/补封面"):
+            return
+        root = Path(self.root_var.get())
+        self.app.async_run(lambda: core.scan(root), done=self._scan_done,
+                           err=self.task_error)
+
+    def _scan_done(self, songs):
+        self.end_task()
+        self._on_scan(songs)
+
+    def _on_scan(self, songs):
+        self.songs = songs
+        self.refresh()
+        self.log(f"扫描完成：{len(songs)} 首（无封面 {sum(1 for s in songs if not COV.has_cover(s.audio))}）")
+
+    def refresh(self):
+        kw = self.kw.get().strip().lower()
+        rows = []
+        for s in self.songs:
+            has = COV.has_cover(s.audio)
+            if self.only_missing.get() and has:
+                continue
+            if kw and kw not in (s.title + " " + s.artist).lower():
+                continue
+            rows.append((s, (s.title, s.artist, "有" if has else "无", "")))
+        self.fill_tree(rows)
+        self.count_var.set(f"{len(rows)} 首")
+
+    def start(self, interactive: bool):
+        songs = self.selected() or self._visible_songs()
+        if not songs:
+            messagebox.showinfo("提示", "没有可处理的歌")
+            return
+        auto = self.var_auto.get()
+        also_file = self.var_file.get()
+        cfg = self.app.cfg
+        http = self.app.http
+
+        def retrieve(song):
+            return COV.find_covers(song, cfg, http, log=self.log)
+
+        def process(song, entries):
+            self._process_cover(song, entries, interactive, auto, also_file)
+
+        self.start_pipeline(songs, retrieve, process, "批量补封面")
+
+    def _visible_songs(self):
+        return [s for s in self.songs
+                if (not self.only_missing.get() or not COV.has_cover(s.audio))]
+
+    def cleanup_covers(self):
+        root = Path(self.root_var.get())
+        if not root.exists():
+            messagebox.showerror("清理", f"目录不存在：{root}")
+            return
+        if not messagebox.askyesno(
+                "清理共用封面",
+                "将把平铺目录里的 cover.jpg / cover.png 移到备份目录。\n"
+                "内嵌封面（每个音频里的 covr/APIC）不受影响。\n"
+                "这些歌之后需要重新补封面。继续？"):
+            return
+        if not self.begin_task("清理封面"):
+            return
+        try:
+            moved = COV.cleanup_shared_covers(root, log=self.log)
+            self.app.log(f"清理完成：移走 {moved} 个共用封面")
+        finally:
+            self.end_task()
+        self.scan()
+
+    def _process_cover(self, song, entries, interactive, auto_first, also_file):
+        entries = entries or []
+        if not entries:
+            self.log("    没找到封面")
+            self.set_row(song, (song.title, song.artist,
+                                "有" if COV.has_cover(song.audio) else "无",
+                                "没找到"), "fail")
+            return
+        columns = COV.build_cover_columns(entries)
+        auto = auto_first or not interactive
+        if auto:
+            picks = {"cover": COV.best_cover_pick(columns, entries)}
+        else:
+            job = J.build_cover_job(song, columns, self.app.cfg)
+            result = J.run_confirm(job, self.app.cfg)
+            if result.get("action") != "accept":
+                self.log("    已跳过")
+                return
+            picks = result.get("picks") or {}
+        ok, msg = COV.apply_cover_pick(song, columns, picks.get("cover") or {},
+                                       self.app.cfg, self.app.http,
+                                       also_file=also_file, log=self.log)
+        self.log("    " + msg)
+        tag = "done" if ok else "fail"
+        self.set_row(song, (song.title, song.artist,
+                            "有" if COV.has_cover(song.audio) else "无",
+                            msg[:50]), tag)
+
+
+class MetaPage(BasePage):
+    def __init__(self, master, app):
+        super().__init__(master, app)
+        self._build()
+
+    def _build(self):
+        bar = ttk.Frame(self)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="目录").pack(side="left")
+        default = (self.cfg["paths"].get("am_roots") or self.cfg["paths"].get("music_roots") or [""])[0]
+        self.root_var = tk.StringVar(value=default)
+        ttk.Entry(bar, textvariable=self.root_var, width=58).pack(side="left", padx=4)
+        ttk.Button(bar, text="浏览…", command=self.browse).pack(side="left")
+        ttk.Button(bar, text="扫描", command=self.scan).pack(side="left", padx=6)
+        ttk.Button(bar, text="用 LX 目录", command=lambda: self._quick_dir("lx_roots")).pack(
+            side="left", padx=(0, 4))
+        ttk.Button(bar, text="用 AM 目录", command=lambda: self._quick_dir("am_roots")).pack(side="left")
+        self.count_var = tk.StringVar(value="未扫描")
+        ttk.Label(bar, textvariable=self.count_var).pack(side="left", padx=8)
+
+        fbar = ttk.Frame(self)
+        fbar.pack(fill="x", pady=4)
+        self.kw = tk.StringVar()
+        ttk.Label(fbar, text="关键字").pack(side="left")
+        e = ttk.Entry(fbar, textvariable=self.kw, width=22)
+        e.pack(side="left", padx=4)
+        e.bind("<KeyRelease>", lambda _e: self.refresh())
+        self.var_rename = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fbar, text="同时重命名音频 + .lrc/.ttml", variable=self.var_rename).pack(
+            side="left", padx=12)
+        self.var_only_foreign = tk.BooleanVar(value=True)
+        ttk.Checkbutton(fbar, text="只显示可能是英文/罗马音的歌", variable=self.var_only_foreign,
+                        command=self.refresh).pack(side="left")
+
+        self.tree = self.make_tree(self, "meta")
+
+        act = ttk.Frame(self)
+        act.pack(fill="x", pady=4)
+        ttk.Button(act, text="还原选中（逐首确认）", command=lambda: self.start(True)).pack(side="left")
+        ttk.Button(act, text="批量应用默认", command=lambda: self.start(False)).pack(side="left", padx=6)
+        ttk.Button(act, text="回滚选中", command=self.rollback).pack(side="left", padx=6)
+        self.pbar = ttk.Progressbar(act, mode="determinate", length=240)
+        self.pbar.pack(side="right")
+
+    def browse(self):
+        d = filedialog.askdirectory(initialdir=str(self.root_dir("am_roots")))
+        if d:
+            self.root_var.set(d)
+
+    def _quick_dir(self, key: str):
+        roots = self.cfg["paths"].get(key) or []
+        if roots:
+            self.root_var.set(roots[0])
+
+    def scan(self):
+        if not self.begin_task("扫描/元数据"):
+            return
+        root = Path(self.root_var.get())
+        self.app.async_run(lambda: [s for s in core.scan(root)
+                                    if s.audio.suffix.lower() in (".m4a", ".mp3", ".flac")],
+                           done=self._scan_done, err=self.task_error)
+
+    def _scan_done(self, songs):
+        self.end_task()
+        self._on_scan(songs)
+
+    def _on_scan(self, songs):
+        self.songs = songs
+        self.refresh()
+        self.log(f"扫描完成：{len(songs)} 首")
+
+    def refresh(self):
+        kw = self.kw.get().strip().lower()
+        rows = []
+        for s in self.songs:
+            if kw and kw not in (s.title + " " + s.artist + " " + (s.album or "")).lower():
+                continue
+            if self.var_only_foreign.get() and not (not META.looks_native(s.title)):
+                continue
+            tags = META.read_full_tags(s.audio)
+            rows.append((s, (s.title, s.artist, s.album, tags.get("date", ""),
+                             "有" if COV.has_cover(s.audio) else "无", "")))
+        self.fill_tree(rows)
+        self.count_var.set(f"{len(rows)} 首")
+
+    def start(self, interactive: bool):
+        songs = self.selected() or self._visible_songs()
+        if not songs:
+            messagebox.showinfo("提示", "没有可处理的歌")
+            return
+        rename = self.var_rename.get()
+        cfg = self.app.cfg
+        http = self.app.http
+
+        def retrieve(song):
+            hits = META.collect_meta(song, cfg, http, log=self.log)
+            return META.build_fields(song, hits, cfg) if hits else []
+
+        def process(song, fields):
+            self._process_meta(song, fields, interactive, rename)
+
+        self.start_pipeline(songs, retrieve, process, "批量还原元数据")
+
+    def _visible_songs(self):
+        kw = self.kw.get().strip().lower()
+        return [s for s in self.songs
+                if (not kw or kw in (s.title + s.artist).lower())
+                and (not self.var_only_foreign.get() or not META.looks_native(s.title))]
+
+    def _process_meta(self, song, fields, interactive, rename):
+        fields = fields or []
+        if not fields:
+            self.log("    没有候选")
+            return
+        if interactive:
+            job = J.build_meta_job(song, fields, self.app.cfg)
+            result = J.run_confirm(job, self.app.cfg)
+            if result.get("action") != "accept":
+                self.log("    已跳过")
+                return
+            picked = result.get("fields") or {}
+        else:
+            picked = {}
+            for f in fields:
+                cand = next((c for c in f["candidates"] if c.get("checked")), None)
+                if cand:
+                    picked[f["key"]] = {"source": cand["source"], "value": cand["value"]}
+        if not picked:
+            self.log("    没有勾选字段")
+            return
+        for line in META.apply_fields(song, picked, self.app.cfg,
+                                      rename=rename, log=self.log):
+            self.log("    " + line)
+        self.set_row(song, (song.title, song.artist, song.album, "", "", "已更新"), "done")
+
+
+    def rollback(self):
+        songs = self.selected()
+        if not songs:
+            messagebox.showinfo("回滚", "请选中要回滚的歌")
+            return
+        ok = 0
+        for song in songs:
+            audio = Path(song.audio)
+            bak = audio.parent / (audio.name + ".namerestore.json")
+            if not bak.exists():
+                self.log(f"  没有备份：{audio.name}")
+                continue
+            try:
+                data = json.loads(bak.read_text(encoding="utf-8"))
+                old = data.get("old_tags") or {}
+                target = Path(data.get("new_path") or audio)
+                if not target.exists():
+                    target = audio
+                from mutagen import File as MFile
+                f = MFile(str(target), easy=True)
+                if f:
+                    for key, tag in (("title", "title"), ("artist", "artist"),
+                                     ("album", "album"), ("date", "date"),
+                                     ("track", "tracknumber"), ("disc", "discnumber")):
+                        if old.get(key):
+                            f[tag] = [old[key]]
+                    f.save()
+                new_path = data.get("new_path")
+                old_path = Path(data.get("old_path") or audio)
+                if new_path and Path(new_path).exists() and not old_path.exists():
+                    for suf in ("", ".lrc", ".ttml"):
+                        src = Path(new_path).with_suffix(suf) if suf else Path(new_path)
+                        dst = old_path.with_suffix(suf) if suf else old_path
+                        if src.exists() and not dst.exists():
+                            src.rename(dst)
+                ok += 1
+            except Exception as e:                   # noqa: BLE001
+                self.log(f"  回滚失败 {audio.name}: {e}")
+        self.log(f"回滚完成：{ok}/{len(songs)}")
+        self.refresh()
+

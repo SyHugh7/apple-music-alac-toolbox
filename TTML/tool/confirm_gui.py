@@ -149,7 +149,7 @@ class ConfirmApp:
             self._build_columns(body)
 
         bar = tk.Frame(self.root, bg=pal["bg"])
-        bar.pack(fill="x", padx=8, pady=8)
+        bar.pack(fill="x", padx=8, pady=(8, 2))
         self.lazy_var = tk.BooleanVar(value=False)
         if self.kind != "replace":
             tk.Checkbutton(bar, text="我懒得看了（默认第一）", variable=self.lazy_var,
@@ -170,13 +170,15 @@ class ConfirmApp:
             self.cover_label.pack(side="left", padx=8)
             self._update_cover_label()
 
-        ttk.Button(bar, text="打开歌曲目录", command=self.open_song_dir).pack(side="right", padx=4)
-        ttk.Button(bar, text="确认替换 (Enter)" if self.kind == "replace" else "确认 (Enter)",
+        btnbar = tk.Frame(self.root, bg=pal["bg"])
+        btnbar.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Button(btnbar, text="打开歌曲目录", command=self.open_song_dir).pack(side="left", padx=(0, 4))
+        ttk.Button(btnbar, text="确认替换 (Enter)" if self.kind == "replace" else "确认 (Enter)",
                    command=self.on_accept).pack(side="right", padx=4)
-        ttk.Button(bar, text="全部不替换 (Esc)" if self.kind == "replace" else "跳过 (Esc)",
+        ttk.Button(btnbar, text="全部不替换 (Esc)" if self.kind == "replace" else "跳过 (Esc)",
                    command=self.on_skip).pack(side="right", padx=4)
         if self.kind != "replace":
-            ttk.Button(bar, text="我已手动处理", command=self.on_manual).pack(side="right", padx=4)
+            ttk.Button(btnbar, text="我已手动处理", command=self.on_manual).pack(side="right", padx=4)
 
         if self.kind == "lyrics":
             self._refresh_preview()
@@ -230,6 +232,24 @@ class ConfirmApp:
                                        fg=pal["sub"], bg=pal["bg"], justify="left",
                                        wraplength=1000)
         self.out_hint_label.pack(side="left", padx=8)
+
+        conflicts = self.job.get("conflicts") or []
+        if conflicts:
+            row3 = tk.Frame(parent, bg=pal["bg"])
+            row3.pack(fill="x", pady=(3, 0))
+            names = {"ttml": ".ttml", "lrc": ".lrc"}
+            tk.Label(row3, text="已有旧文件：" + "  ".join(names.get(c, c) for c in conflicts),
+                     font=FONT_SMALL, fg=pal["warning"], bg=pal["bg"]).pack(side="left")
+            self.var_conflict = tk.StringVar(value="backup")
+            for val, text in (("skip", "不替换"), ("over", "覆盖"),
+                              ("backup", "替换 + .bak")):
+                tk.Radiobutton(row3, text=text, variable=self.var_conflict, value=val,
+                               font=FONT_SMALL, bg=pal["bg"], fg=pal["fg"],
+                               selectcolor=pal["panel"]).pack(side="left", padx=(8, 0))
+            self.var_conflict_batch = tk.BooleanVar(value=False)
+            tk.Checkbutton(row3, text="本批全部", variable=self.var_conflict_batch,
+                           font=FONT_SMALL, bg=pal["bg"], fg=pal["fg"],
+                           selectcolor=pal["panel"]).pack(side="left", padx=(10, 0))
 
     def _out_hint(self) -> str:
         title = (self.song.get("title") or "song")
@@ -448,6 +468,7 @@ class ConfirmApp:
                                   fg=pal["fg"], bd=1, relief="groove", padx=2, pady=2)
         paned.add(left_box, minsize=160, stretch="always")
         paned.add(right_box, minsize=220, stretch="always")
+        self._sash_middle(paned)
 
         def _new_editor(box, editable: bool):
             wrap = tk.Frame(box, bg=pal["bg"])
@@ -505,6 +526,20 @@ class ConfirmApp:
         lines.append("下方选一张写入；「替换 + .bak」会先把旧封面备份。")
         tk.Label(txt, text="\n".join(lines), font=FONT_SMALL, fg=pal["fg"],
                  bg=pal["panel2"], justify="left", anchor="w").pack(anchor="w")
+        if self.job.get("has_cover"):
+            row = tk.Frame(txt, bg=pal["panel2"])
+            row.pack(anchor="w", pady=(4, 0))
+            self.var_cover_conflict = tk.StringVar(value="backup")
+            for val, text in (("skip", "不替换"), ("over", "覆盖"),
+                              ("backup", "替换 + .bak")):
+                tk.Radiobutton(row, text=text, variable=self.var_cover_conflict,
+                               value=val, font=FONT_SMALL, bg=pal["panel2"],
+                               fg=pal["fg"],
+                               selectcolor=pal["panel"]).pack(side="left", padx=(0, 8))
+            self.var_cover_conflict_batch = tk.BooleanVar(value=False)
+            tk.Checkbutton(row, text="本批", variable=self.var_cover_conflict_batch,
+                           font=FONT_SMALL, bg=pal["panel2"], fg=pal["fg"],
+                           selectcolor=pal["panel"]).pack(side="left", padx=(6, 0))
 
     def _build_replace(self, parent):
         import tkinter as tk
@@ -527,6 +562,23 @@ class ConfirmApp:
         tk.Checkbutton(parent, text="本批全部使用此选择（本次运行内不再询问）",
                        variable=self.var_batch, font=FONT, bg=pal["bg"], fg=pal["fg"],
                        selectcolor=pal["panel"]).pack(anchor="w", pady=(6, 0))
+
+    @staticmethod
+    def _sash_middle(paned):
+        """分栏初始位置自动放中间（否则一侧会被折叠，要手动拖）。"""
+        def _once(_e=None):
+            if getattr(paned, "_sash_done", False):
+                return
+            try:
+                w = paned.winfo_width()
+                if w > 200:
+                    paned.sash_place(0, w // 2, 0)
+                    paned._sash_done = True
+            except Exception:                          # noqa: BLE001
+                pass
+
+        paned.bind("<Configure>", _once)
+        paned.after(80, _once)
 
     def _build_replace_page(self, parent, key: str, it: dict):
         import tkinter as tk
@@ -556,6 +608,7 @@ class ConfirmApp:
                                   fg=pal["fg"], bd=1, relief="groove", padx=2, pady=2)
         paned.add(left_box, minsize=200, stretch="always")
         paned.add(right_box, minsize=200, stretch="always")
+        self._sash_middle(paned)
 
         def _ro(box):
             wrap = tk.Frame(box, bg=pal["bg"])
@@ -1034,7 +1087,8 @@ class ConfirmApp:
     def _finish(self, action: str, picks: dict, fields: dict | None = None,
                 lazy: bool = False, write: dict | None = None,
                 also: dict | None = None, edited: dict | None = None,
-                choices: dict | None = None, batch: bool = False):
+                choices: dict | None = None, batch: bool = False,
+                conflict: dict | None = None):
         self.result = {"action": action, "picks": picks, "lazy": lazy}
         if fields:
             self.result["fields"] = fields
@@ -1048,6 +1102,8 @@ class ConfirmApp:
             self.result["choices"] = choices
         if batch:
             self.result["batch"] = True
+        if conflict is not None:
+            self.result["conflict"] = conflict
         try:
             self.out.parent.mkdir(parents=True, exist_ok=True)
             self.out.write_text(json.dumps(self.result, ensure_ascii=False), encoding="utf-8")
@@ -1083,6 +1139,13 @@ class ConfirmApp:
             return
         write = self._write_flags()
         edited = self._collect_edits()
+        conflict = None
+        if self.kind == "lyrics" and getattr(self, "var_conflict", None) is not None:
+            conflict = {"choice": self.var_conflict.get(),
+                        "batch": bool(self.var_conflict_batch.get())}
+        if self.kind == "cover" and getattr(self, "var_cover_conflict", None) is not None:
+            conflict = {"choice": self.var_cover_conflict.get(),
+                        "batch": bool(self.var_cover_conflict_batch.get())}
         also = None
         if self.kind == "lyrics":
             also = {"cover": bool(getattr(self, "var_also_cover", None)
@@ -1100,15 +1163,15 @@ class ConfirmApp:
                 self._finish("skip", {}, lazy=True)
                 return
             self._finish("accept", picks, lazy=True, write=write, also=also,
-                         edited=edited)
+                         edited=edited, conflict=conflict)
             return
         if self.kind == "lyrics":
             self._finish("accept", {
                 "ttml": self._pick_by_label(self.combo_ttml, "ttml"),
                 "lrc": self._pick_by_label(self.combo_lrc, "lrc"),
-            }, write=write, also=also, edited=edited)
+            }, write=write, also=also, edited=edited, conflict=conflict)
         else:
-            self._finish("accept", self._default_picks())
+            self._finish("accept", self._default_picks(), conflict=conflict)
 
     def open_song_dir(self):
         audio = self.song.get("audio") or ""

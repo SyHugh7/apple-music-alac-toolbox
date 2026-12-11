@@ -12,19 +12,16 @@ from . import meta as META
 def apply_cover(song, cfg: dict, http=None, log=print,
                 no_confirm: bool = False,
                 also_file: bool | None = None,
-                entries=None, decisions: dict | None = None) -> tuple[bool, str]:
+                entries=None, decisions: dict | None = None,
+                conflict_choice: str | None = None) -> tuple[bool, str]:
     if entries is None:
         entries = COV.find_covers(song, cfg, http, log=log)
     if not entries:
         msg = "没找到封面"
         log("    " + msg)
         return False, msg
-    decision = cover_decision(song, cfg, decisions, no_confirm, log)
-    if decision == "skip":
-        msg = "已有封面，按选择不替换"
-        log("    " + msg)
-        return False, msg
     columns = COV.build_cover_columns(entries)
+    conflict: dict = {}
     if no_confirm:
         picks = COV.best_cover_pick(columns, entries)
     else:
@@ -33,6 +30,13 @@ def apply_cover(song, cfg: dict, http=None, log=print,
         if result.get("action") != "accept":
             return False, "已跳过封面"
         picks = (result.get("picks") or {}).get("cover") or {}
+        conflict = result.get("conflict") or {}
+    choice = conflict.get("choice") or conflict_choice
+    decision = cover_decision(song, cfg, decisions, no_confirm, log, choice=choice)
+    if decision == "skip":
+        msg = "已有封面，按选择不替换"
+        log("    " + msg)
+        return False, msg
     ok, msg = COV.apply_cover_pick(song, columns, picks, cfg, http,
                                    also_file=also_file, log=log, decision=decision)
     log("    " + msg)
@@ -40,8 +44,9 @@ def apply_cover(song, cfg: dict, http=None, log=print,
 
 
 def cover_decision(song, cfg: dict, decisions: dict | None,
-                    no_confirm: bool, log=print) -> str:
-    """已有内嵌封面时：不替换 / 覆盖 / 替换+.bak。"""
+                    no_confirm: bool, log=print,
+                    choice: str | None = None) -> str:
+    """已有内嵌封面时：不替换 / 覆盖 / 替换+.bak（选择在封面确认页里做）。"""
     from pathlib import Path
 
     from . import conflict as CF
@@ -50,6 +55,8 @@ def cover_decision(song, cfg: dict, decisions: dict | None,
     if not COV.has_cover(audio):
         return "over"
     decisions = decisions if decisions is not None else {}
+    if choice in CF.CHOICES:
+        return choice
     if no_confirm:
         return "over"
     m = CF.mode(cfg)
@@ -59,12 +66,8 @@ def cover_decision(song, cfg: dict, decisions: dict | None,
         return decisions["_batch"]
     if decisions.get("cover") in CF.CHOICES:
         return decisions["cover"]
-    got = CF.ask([{"key": "cover", "label": "内嵌封面", "path": str(audio),
-                   "old": "（当前已有内嵌封面）", "new": "（将写入新封面）",
-                   "binary": True}],
-                 song, cfg, header="保存前确认：内嵌封面会被替换")
-    decisions.update(got)
-    return got.get("cover") or got.get("_batch") or "skip"
+    log("    已有内嵌封面：默认备份后替换")
+    return "backup"
 
 
 def apply_meta_fields(song, cfg: dict, fields: list[dict], log=print,

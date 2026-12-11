@@ -99,19 +99,13 @@ def resolve(writes: list[tuple[str, Path, str]], song, cfg: dict,
             decisions.setdefault(k, decisions["_batch"])
         return decisions
 
-    pending = [(k, p, text) for k, p, text in conflicts if k not in decisions]
-    if not pending:
-        return decisions
-    labels = {"lrc": "LRC 文件", "ttml": "TTML 文件", "cover": "封面"}
-    items = [_item(k, labels.get(k, k.upper()), p, text) for k, p, text in pending]
-    if len(items) == 1:
-        log(f"    已有 {Path(items[0]['path']).name}，等待选择…")
-    else:
-        log(f"    已有 {len(items)} 个旧文件，等待选择…")
-    got = ask(items, song, cfg, header="保存前确认：这些文件会被替换")
-    decisions.update(got)
-    for k, _p, _t in pending:
-        decisions.setdefault(k, decisions.get("_batch") or "skip")
+    # 确认页里已经选过（conflict_choice / _batch）；没有时默认备份后替换，
+    # 不额外弹窗（用户要求所有决定都在原确认页完成）。
+    pending = [k for k, _p, _t in conflicts if k not in decisions]
+    if pending:
+        log(f"    已有旧文件（{', '.join(pending)}）：默认备份后替换")
+        for k in pending:
+            decisions.setdefault(k, "backup")
     return decisions
 
 

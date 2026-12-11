@@ -447,12 +447,15 @@ class LyricsPage(BasePage):
                 else:
                     ttml_e, lrc_e = J.select_entries(entries, result)
                     flags = result.get("write") or {}
+                    cf = result.get("conflict") or {}
                     written = L.write_lyrics(
                         song, self.app.cfg, ttml_e, lrc_e, log=self.log,
                         enabled=flags or None,
                         translate=bool(flags.get("translate", True)),
                         overrides=result.get("edited"),
-                        decisions=getattr(self.app, "conflict_decisions", None))
+                        decisions=getattr(self.app, "conflict_decisions", None),
+                        conflict_choice=cf.get("choice"),
+                        conflict_batch=bool(cf.get("batch")))
                     status = (f"{ttml_e.source if ttml_e else '-'} / "
                               f"{lrc_e.source if lrc_e else '-'}")
                     self.log(f"    ✓ {status} → "
@@ -506,11 +509,14 @@ class LyricsPage(BasePage):
             return
         ttml_e, lrc_e = J.select_entries(entries, result)
         flags = result.get("write") or {}
+        cf = result.get("conflict") or {}
         written = L.write_lyrics(song, self.app.cfg, ttml_e, lrc_e,
                                  log=self.log, force=True, enabled=flags or None,
                                  translate=bool(flags.get("translate", True)),
                                  overrides=result.get("edited"),
-                                 decisions=getattr(self.app, "conflict_decisions", None))
+                                 decisions=getattr(self.app, "conflict_decisions", None),
+                                 conflict_choice=cf.get("choice"),
+                                 conflict_batch=bool(cf.get("batch")))
         self.log("已写入：" + ", ".join(str(p) for p in written))
         self.refresh()
 
@@ -645,6 +651,7 @@ class CoverPage(BasePage):
             return
         columns = COV.build_cover_columns(entries)
         auto = auto_first or not interactive
+        choice = None
         if auto:
             picks = {"cover": COV.best_cover_pick(columns, entries)}
         else:
@@ -654,13 +661,15 @@ class CoverPage(BasePage):
                 self.log("    已跳过")
                 return
             picks = result.get("picks") or {}
+            choice = (result.get("conflict") or {}).get("choice")
+        decision = actions.cover_decision(
+            song, self.app.cfg,
+            getattr(self.app, "conflict_decisions", None),
+            False, log=self.log, choice=choice)
         ok, msg = COV.apply_cover_pick(song, columns, picks.get("cover") or {},
                                        self.app.cfg, self.app.http,
                                        also_file=also_file, log=self.log,
-                                       decision=actions.cover_decision(
-                                           song, self.app.cfg,
-                                           getattr(self.app, "conflict_decisions", None),
-                                           False, log=self.log))
+                                       decision=decision)
         self.log("    " + msg)
         tag = "done" if ok else "fail"
         self.set_row(song, (song.title, song.artist,

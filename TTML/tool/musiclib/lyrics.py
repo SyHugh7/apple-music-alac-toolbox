@@ -425,7 +425,9 @@ def write_lyrics(song, cfg: dict, ttml_cand: LyricCandidate | None,
                  force: bool = False, enabled: dict | None = None,
                  translate: bool = True,
                  overrides: dict | None = None,
-                 decisions: dict | None = None) -> list[Path]:
+                 decisions: dict | None = None,
+                 conflict_choice: str | None = None,
+                 conflict_batch: bool = False) -> list[Path]:
     """写 .ttml/.lrc。
 
     overrides: 确认页工作区里改过的文件本体 {"ttml": str, "lrc": str}。
@@ -466,6 +468,11 @@ def write_lyrics(song, cfg: dict, ttml_cand: LyricCandidate | None,
     if force:
         for kind, _p, _t in writes:
             decisions[kind] = "over"
+    if conflict_choice in CF.CHOICES:
+        for kind, _p, _t in writes:
+            decisions.setdefault(kind, conflict_choice)
+        if conflict_batch:
+            decisions["_batch"] = conflict_choice
     decisions = CF.resolve(writes, song, cfg, decisions, log=log,
                            mode_override="always" if force else None)
 

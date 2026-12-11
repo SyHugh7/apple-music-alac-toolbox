@@ -111,11 +111,14 @@ def cmd_lyrics(args, cfg: dict) -> int:
     if args.json:
         pass
     flags = result.get("write") or {}
+    cf = result.get("conflict") or {}
     written = write_lyrics(song, cfg, ttml_entry, lrc_entry, log=print,
                            force=bool(getattr(args, "force", False)),
                            enabled=flags or None,
                            translate=bool(flags.get("translate", True)),
-                           overrides=result.get("edited"))
+                           overrides=result.get("edited"),
+                           conflict_choice=cf.get("choice"),
+                           conflict_batch=bool(cf.get("batch")))
     print("已写入：")
     for p in written:
         print("  " + str(p))
@@ -153,10 +156,13 @@ def cmd_post(args, cfg: dict) -> int:
             if result.get("action") == "accept":
                 ttml_entry, lrc_entry = J.select_entries(entries, result)
                 flags = result.get("write") or {}
+                cf = result.get("conflict") or {}
                 written = write_lyrics(song, cfg, ttml_entry, lrc_entry, log=print,
                                        force=True, enabled=flags or None,
                                        translate=bool(flags.get("translate", True)),
-                                       overrides=result.get("edited"))
+                                       overrides=result.get("edited"),
+                                       conflict_choice=cf.get("choice"),
+                                       conflict_batch=bool(cf.get("batch")))
                 print("歌词已写入：")
                 for p in written:
                     print("  " + str(p))

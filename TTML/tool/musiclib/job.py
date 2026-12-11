@@ -96,6 +96,8 @@ def build_lyrics_job(song, entries, cfg: dict) -> dict:
                            "translate": bool(beh.get("write_translate", True))},
         "translate_source": next((getattr(e, "trans_source", "") or ""
                                   for e in entries if getattr(e, "trans_source", "")), ""),
+        "conflicts": [k for k, suf in (("ttml", ".ttml"), ("lrc", ".lrc"))
+                      if Path(song.audio).with_suffix(suf).exists()],
         "defaults": (lambda td: {"ttml": td,
                                  "lrc": _default("lrc", prefer=td.get("source", ""))})(_default("ttml")),
         "lazy": (cfg.get("behavior") or {}).get("lazy", "first"),
@@ -115,10 +117,17 @@ def build_cover_job(song, columns: list[dict], cfg: dict | None = None) -> dict:
             if score > best_score:
                 best_score = score
                 best = {"source": col.get("source", ""), "index": i}
+    has_cover = False
+    try:
+        from . import cover as COV
+        has_cover = bool(COV.has_cover(Path(song.audio)))
+    except Exception:                                # noqa: BLE001
+        pass
     return {
         "kind": "cover",
         "song": song_info(song),
         "columns": columns,
+        "has_cover": has_cover,
         "defaults": {"cover": best or {}},
         "lazy": beh.get("lazy", "first"),
         "lazy_min_score": float(beh.get("lazy_min_score") or 0.62),

@@ -588,16 +588,39 @@ class ConfirmApp:
             "del": "#ff8a8a" if dark else "#b71c1c",
             "add": "#7bd88f" if dark else "#1b5e20",
             "chg": "#ffd479" if dark else "#8a5a00",
+            "err_bg": "#4a1c1c" if dark else "#ffdcdc",
+            "warn_bg": "#463c1a" if dark else "#fff1c2",
             "ok": self.pal["ok"],
         }
 
-    def _set_view(self, kind: str, txt, text: str, readonly: bool):
+    def _set_view(self, kind: str, txt, text: str, readonly: bool,
+                  issues: list | None = None):
         txt.configure(state="normal")
         txt.delete("1.0", "end")
         txt.insert("1.0", text)
         self._highlight_text(kind, txt)
+        if issues:
+            self._mark_issues(kind, txt, issues)
         txt.edit_modified(False)
         txt.configure(state="disabled" if readonly else "normal")
+
+    def _mark_issues(self, kind: str, txt, issues: list[tuple[str, int, str]]):
+        """问题行整行标色：err 红底红字，warn 黄底黄字。"""
+        cols = self._hl_colors()
+        for tag in ("errline", "warnline"):
+            txt.tag_remove(tag, "1.0", "end")
+        txt.tag_configure("errline", background=cols["err_bg"],
+                          foreground=cols["err"])
+        txt.tag_configure("warnline", background=cols["warn_bg"],
+                          foreground=cols["warn"])
+        for level, line, _msg in issues:
+            if not line or line < 1:
+                continue
+            tag = "errline" if level == "err" else "warnline"
+            try:
+                txt.tag_add(tag, f"{line}.0", f"{line + 1}.0")
+            except Exception:                          # noqa: BLE001
+                pass
 
     def _highlight_text(self, kind: str, txt):
         cols = self._hl_colors()
@@ -656,14 +679,16 @@ class ConfirmApp:
             return
         text = txt.get("1.0", "end-1c")
         self._highlight_text(kind, txt)
-        self._validate(kind, text)
+        issues = self._validate(kind, text)
+        self._mark_issues(kind, txt, issues)
 
-    def _validate(self, kind: str, text: str) -> None:
+    def _validate(self, kind: str, text: str) -> list[tuple[str, int, str]]:
         """校验并显示 err/warn；只做高亮提示，不阻止保存、不改内容。"""
         issues: list[tuple[str, int, str]] = []
         if not text.strip():
-            self._show_issues(kind, [("warn", 0, "内容为空（该格式不会写入）")])
-            return
+            issues = [("warn", 0, "内容为空（该格式不会写入）")]
+            self._show_issues(kind, issues)
+            return issues
         if kind == "lrc":
             ts = re.compile(r"^\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
             meta = re.compile(r"^\[[A-Za-z][A-Za-z0-9#_-]*:[^\]]*\]")
@@ -701,10 +726,14 @@ class ConfirmApp:
                 ps = [el for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "p"]
                 if not ps:
                     issues.append(("warn", 0, "没有 <p> 歌词行"))
-                bad = [el for el in ps if el.get("begin") is None or el.get("end") is None]
-                if bad:
-                    issues.append(("warn", 0, f"{len(bad)} 个 <p> 缺 begin/end"))
+                # 按行定位缺少 begin/end 的 <p>，便于整行标黄
+                for i, line in enumerate(text.splitlines(), 1):
+                    bad = [m.group(0) for m in re.finditer(r"<p\b[^>]*>", line)
+                           if "begin=" not in m.group(0) or "end=" not in m.group(0)]
+                    if bad:
+                        issues.append(("warn", i, f"这行 {len(bad)} 个 <p> 缺 begin/end"))
         self._show_issues(kind, issues)
+        return issues
 
     def _show_issues(self, kind: str, issues: list[tuple[str, int, str]]):
         label = self.status_labels.get(kind)
@@ -728,8 +757,8 @@ class ConfirmApp:
         text = self.orig.get(kind, "")
         txt = self.work_views.get(kind)
         if txt is not None:
-            self._set_view(kind, txt, text, readonly=False)
-            self._validate(kind, text)
+            issues = self._validate(kind, text)
+            self._set_view(kind, txt, text, readonly=False, issues=issues)
 
     def _cache_key(self, kind: str) -> tuple:
         combo = self.combo_ttml if kind == "ttml" else self.combo_lrc
@@ -898,9 +927,11 @@ class ConfirmApp:
             right = text if shown is None or shown == text else shown
             if right == text:
                 self.edit_cache.pop(new_key, None)
-            self._set_view(kind, raw, text, readonly=True)
+            raw_issues = self._validate(kind, text)
+            self._set_view(kind, raw, text, readonly=True, issues=raw_issues)
             self._set_view(kind, work, right, readonly=False)
-            self._validate(kind, right)
+            work_issues = self._validate(kind, right)
+            self._mark_issues(kind, work, work_issues)
 
     def _collect_edits(self) -> dict:
         """工作区里改过的文本（与原文件不同才返回）。"""

@@ -122,6 +122,9 @@ class ConfirmApp:
         tk.Label(head, text=hint, font=FONT_SMALL, fg=pal["sub"], bg=pal["bg"]).pack(
             side="left", padx=8, pady=(12, 0))
 
+        if self.kind == "cover":
+            self._build_current_cover(self.root)
+
         body = tk.Frame(self.root, bg=pal["bg"])
         body.pack(fill="both", expand=True, padx=8, pady=(6, 0))
 
@@ -470,6 +473,39 @@ class ConfirmApp:
         self.status_labels[kind].pack(fill="x", padx=4, pady=(2, 0))
 
     # ---- replace：旧文件替换确认（一个窗口内分页）----
+    def _build_current_cover(self, parent):
+        """封面确认页顶部：现有内嵌封面/目录封面文件的说明 + 缩略图。"""
+        import tkinter as tk
+
+        from musiclib import cover as COV
+
+        pal = self.pal
+        audio = Path(self.song.get("audio") or "")
+        info = COV.embedded_cover_info(audio) if audio else {"bytes": 0}
+        preview = COV.cover_preview_path(audio, 140) if audio else ""
+        box = tk.Frame(parent, bg=pal["panel2"], bd=1, relief="groove")
+        box.pack(fill="x", padx=8, pady=(0, 4))
+        if preview:
+            self._image_preview(box, preview, size=120)
+        txt = tk.Frame(box, bg=pal["panel2"])
+        txt.pack(side="left", fill="x", expand=True, padx=10, pady=6)
+        lines = []
+        if info.get("bytes"):
+            wh = (f"{info['width']}×{info['height']}"
+                  if info.get("width") else "尺寸未知")
+            lines.append(f"当前内嵌封面：{wh} · {(info.get('ext') or '?').upper()}"
+                         f" · {_size(info['bytes'])}")
+        else:
+            lines.append("当前无内嵌封面")
+        if audio:
+            for name in ("cover.jpg", "cover.jpeg", "cover.png", "cover.webp"):
+                q = audio.parent / name
+                if q.exists():
+                    lines.append(f"目录封面文件：{name}（{_size(q.stat().st_size)}）")
+        lines.append("下方选一张写入；「替换 + .bak」会先把旧封面备份。")
+        tk.Label(txt, text="\n".join(lines), font=FONT_SMALL, fg=pal["fg"],
+                 bg=pal["panel2"], justify="left", anchor="w").pack(anchor="w")
+
     def _build_replace(self, parent):
         import tkinter as tk
         from tkinter import ttk
@@ -1106,21 +1142,25 @@ class ConfirmApp:
         self.root.bind("<Return>", lambda _e: self.on_accept())
         self.root.bind("<Escape>", lambda _e: self.on_skip())
 
-    def _image_preview(self, parent, path: str):
+    def _image_preview(self, parent, path: str, size: int = 300):
         import tkinter as tk
+        try:
+            bg = parent.cget("bg")
+        except Exception:                              # noqa: BLE001
+            bg = self.pal["panel"]
         try:
             from PIL import Image, ImageTk
             im = Image.open(path)
-            im.thumbnail((300, 300))
+            im.thumbnail((size, size))
             self._imgs = getattr(self, "_imgs", [])
             photo = ImageTk.PhotoImage(im)
             self._imgs.append(photo)
-            tk.Label(parent, image=photo, bg=self.pal["panel"]).pack(pady=4)
+            tk.Label(parent, image=photo, bg=bg).pack(pady=4, padx=4)
             return
         except Exception:                              # noqa: BLE001
             pass
         tk.Label(parent, text=f"[图片] {path}", font=FONT_SMALL, fg=self.pal["sub"],
-                 bg=self.pal["panel"]).pack(anchor="w")
+                 bg=bg).pack(anchor="w")
 
 
 # ------------------------------------------------------------------ main

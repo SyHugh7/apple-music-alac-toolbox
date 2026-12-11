@@ -302,6 +302,72 @@ def find_covers(song, cfg: dict | None = None, http: Http | None = None,
 
 
 # ------------------------------------------------------------------ write
+def read_cover_bytes(audio: Path) -> tuple[bytes, str]:
+    """读取内嵌封面 → (data, ext)；没有返回 (b"", "")。"""
+    audio = Path(audio)
+    try:
+        from mutagen import File as MFile
+        f = MFile(str(audio))
+        if f is None:
+            return b"", ""
+        tags = getattr(f, "tags", None) or {}
+        data = b""
+        if hasattr(tags, "get"):
+            covr = tags.get("covr") or []
+            if covr:
+                data = bytes(covr[0])
+        if not data and hasattr(tags, "getall"):
+            apic = tags.getall("APIC")
+            if apic:
+                data = bytes(apic[0].data or b"")
+        if not data:
+            pics = getattr(f, "pictures", []) or []
+            if pics:
+                data = bytes(pics[0].data or b"")
+        return data, (_ext(data) if data else "")
+    except Exception:                                # noqa: BLE001
+        return b"", ""
+
+
+def embedded_cover_info(audio: Path) -> dict:
+    """内嵌封面信息：宽/高/格式/字节数（无封面时 bytes=0）。"""
+    data, ext = read_cover_bytes(audio)
+    info = {"bytes": len(data), "ext": ext, "width": 0, "height": 0}
+    if not data:
+        return info
+    try:
+        import io
+
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            info["width"], info["height"] = im.size
+    except Exception:                                # noqa: BLE001
+        pass
+    return info
+
+
+def cover_preview_path(audio: Path, max_size: int = 420) -> str:
+    """把内嵌封面导出成缩略图，返回本地路径（失败返回 ''）。"""
+    data, _ext = read_cover_bytes(audio)
+    if not data:
+        return ""
+    import io
+
+    key = hashlib.sha1(data).hexdigest()[:16]
+    out = PREVIEW_DIR / f"old-{key}-{max_size}.jpg"
+    if out.exists():
+        return str(out)
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(data))
+        im.thumbnail((max_size, max_size))
+        PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        im.convert("RGB").save(out, "JPEG", quality=88)
+        return str(out)
+    except Exception:                                # noqa: BLE001
+        return ""
+
+
 def has_cover(audio: Path) -> bool:
     try:
         from mutagen import File as MFile

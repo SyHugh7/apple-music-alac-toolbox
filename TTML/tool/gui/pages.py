@@ -17,6 +17,7 @@ from musiclib import job as J
 from musiclib import lyrics as L
 from musiclib import meta as META
 
+from . import scanstate as SS
 from .filters import FilterBar
 
 COLUMNS = {
@@ -32,6 +33,8 @@ COLUMNS = {
 
 
 class BasePage(ttk.Frame):
+    page_key = ""
+
     def __init__(self, master, app):
         super().__init__(master, padding=8)
         self.app = app
@@ -43,6 +46,42 @@ class BasePage(ttk.Frame):
         self._sort_col: str | None = None
         self._sort_rev = False
         self._sort_idx: dict[str, int] = {}
+
+    # ---- 扫描状态留存 ----
+    def make_scan_time(self, parent):
+        self.scan_time_var = tk.StringVar(value="上次扫描：-")
+        ttk.Label(parent, textvariable=self.scan_time_var,
+                  foreground="#888").pack(side="left", padx=(6, 0))
+
+    def mark_scan(self, root):
+        if not self.page_key:
+            return
+        ts = time.strftime("%m-%d %H:%M")
+        if getattr(self, "scan_time_var", None) is not None:
+            self.scan_time_var.set(f"上次扫描：{ts} · {len(self.songs)} 首")
+        SS.save(self.page_key, root, self.songs)
+
+    def restore_scan(self) -> bool:
+        if not self.page_key:
+            return False
+        data = SS.load(self.page_key)
+        if not data:
+            return False
+        songs = SS.songs_from_state(data)
+        if not songs:
+            if getattr(self, "scan_time_var", None) is not None:
+                self.scan_time_var.set("上次扫描：文件已不存在")
+            return False
+        self.songs = songs
+        if getattr(self, "root_var", None) is not None and data.get("root"):
+            self.root_var.set(str(data["root"]))
+        self.refresh()
+        at = str(data.get("at") or "")
+        show = at[5:] if len(at) > 5 else at
+        if getattr(self, "scan_time_var", None) is not None:
+            self.scan_time_var.set(f"上次扫描：{show} · {len(songs)} 首")
+        self.log(f"已恢复上次扫描结果：{len(songs)} 首（{at}）；点「扫描」可刷新")
+        return True
 
     def log(self, msg: str):
         self.app.log(msg)
@@ -216,6 +255,8 @@ class BasePage(ttk.Frame):
 
 # ------------------------------------------------------------------ 歌词
 class LyricsPage(BasePage):
+    page_key = "lyrics"
+
     def __init__(self, master, app):
         super().__init__(master, app)
         self._build()
@@ -228,6 +269,7 @@ class LyricsPage(BasePage):
         ttk.Entry(bar, textvariable=self.root_var, width=58).pack(side="left", padx=4)
         ttk.Button(bar, text="浏览…", command=self.browse).pack(side="left")
         ttk.Button(bar, text="扫描", command=self.scan).pack(side="left", padx=6)
+        self.make_scan_time(bar)
         self.count_var = tk.StringVar(value="未扫描")
         ttk.Label(bar, textvariable=self.count_var).pack(side="left", padx=8)
 
@@ -280,6 +322,7 @@ class LyricsPage(BasePage):
         ttk.Button(act, text="换候选…", command=self.pick).pack(side="left", padx=6)
         self.pbar = ttk.Progressbar(act, mode="determinate", length=240)
         self.pbar.pack(side="right")
+        self.restore_scan()
 
     def update_order_label(self):
         order = list(self.cfg["sources"].get("ttml") or [])
@@ -309,6 +352,7 @@ class LyricsPage(BasePage):
     def _on_scanned(self, songs):
         self.songs = songs
         self.refresh()
+        self.mark_scan(self.root_var.get())
         self.log(f"扫描完成：{len(songs)} 首")
 
     def _visible(self):
@@ -473,6 +517,8 @@ class LyricsPage(BasePage):
 
 # ------------------------------------------------------------------ 封面
 class CoverPage(BasePage):
+    page_key = "cover"
+
     def __init__(self, master, app):
         super().__init__(master, app)
         self._build()
@@ -486,6 +532,7 @@ class CoverPage(BasePage):
         ttk.Entry(bar, textvariable=self.root_var, width=58).pack(side="left", padx=4)
         ttk.Button(bar, text="浏览…", command=self.browse).pack(side="left")
         ttk.Button(bar, text="扫描", command=self.scan).pack(side="left", padx=6)
+        self.make_scan_time(bar)
         self.count_var = tk.StringVar(value="未扫描")
         ttk.Label(bar, textvariable=self.count_var).pack(side="left", padx=8)
 
@@ -513,6 +560,7 @@ class CoverPage(BasePage):
         ttk.Button(act, text="清理共用 cover.*", command=self.cleanup_covers).pack(side="left", padx=6)
         self.pbar = ttk.Progressbar(act, mode="determinate", length=240)
         self.pbar.pack(side="right")
+        self.restore_scan()
 
     def browse(self):
         d = filedialog.askdirectory(initialdir=str(self.root_dir("lx_roots")))
@@ -533,6 +581,7 @@ class CoverPage(BasePage):
     def _on_scan(self, songs):
         self.songs = songs
         self.refresh()
+        self.mark_scan(self.root_var.get())
         self.log(f"扫描完成：{len(songs)} 首（无封面 {sum(1 for s in songs if not COV.has_cover(s.audio))}）")
 
     def refresh(self):
@@ -620,6 +669,8 @@ class CoverPage(BasePage):
 
 
 class MetaPage(BasePage):
+    page_key = "meta"
+
     def __init__(self, master, app):
         super().__init__(master, app)
         self._build()
@@ -633,6 +684,7 @@ class MetaPage(BasePage):
         ttk.Entry(bar, textvariable=self.root_var, width=58).pack(side="left", padx=4)
         ttk.Button(bar, text="浏览…", command=self.browse).pack(side="left")
         ttk.Button(bar, text="扫描", command=self.scan).pack(side="left", padx=6)
+        self.make_scan_time(bar)
         ttk.Button(bar, text="用 LX 目录", command=lambda: self._quick_dir("lx_roots")).pack(
             side="left", padx=(0, 4))
         ttk.Button(bar, text="用 AM 目录", command=lambda: self._quick_dir("am_roots")).pack(side="left")
@@ -660,6 +712,7 @@ class MetaPage(BasePage):
         ttk.Button(act, text="检查格式", command=self.check_formats).pack(side="left", padx=6)
         self.pbar = ttk.Progressbar(act, mode="determinate", length=240)
         self.pbar.pack(side="right")
+        self.restore_scan()
 
     def browse(self):
         d = filedialog.askdirectory(initialdir=str(self.root_dir("am_roots")))
@@ -686,6 +739,7 @@ class MetaPage(BasePage):
     def _on_scan(self, songs):
         self.songs = songs
         self.refresh()
+        self.mark_scan(self.root_var.get())
         self.log(f"扫描完成：{len(songs)} 首")
 
     def refresh(self):

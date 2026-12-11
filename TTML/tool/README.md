@@ -96,6 +96,23 @@ QQ 额外给“同歌手 + 时长差 ≤3s”加 0.35（日文曲名常写成片
 - 每个字必须在所属行区间内
 - 歌词结束时间必须落在音频时长的合理范围（防止版本不符）
 
+## 2026-12-11 更新（确认页编辑 / 替换确认 / 筛选 / 检查）
+
+- **歌词确认页工作区**：下方分「文件原始内容（只读）」与「工作区（可编辑）」，
+  工作区的编辑**直接落盘**；LRC/TTML 语法高亮；err/warn 只做提示，不拦截保存；
+  每个格式一个「恢复原始」。
+- **旧文件替换确认**：写盘前已有 `.lrc` / `.ttml` / 内嵌封面 / `cover.jpg|png` 时，
+  弹一个窗口内分页的替换窗：「不替换 / 覆盖 / 替换 + .bak」；
+  `.bak` 编号 `x.bak → x.bak1 → x.bak2 …`；可勾「本批全部使用此选择」。
+  开关：`behavior.overwrite = ask | always | never`（默认 ask）。
+- **筛选重制**：三页共用筛选条（缺/有 TTML/LRC/封面、只看 ⚠、状态、关键字 AND / `-词` 排除）；
+  筛选变化不丢选择；全选可见 / 全不选 / 反选；列头排序。
+- **翻译源顺序**：默认 网易云 → QQ → Apple Music → 旧文件，
+  可改 `behavior.translate_sources`（设置页也会写入）；确认页显示本次翻译来源。
+- **封面更多信息**：尺寸、格式、体积、来源、匹配分、原图 URL、系统看图；尺寸 < 600 标 ⚠。
+- **元数据检查**：`check --file/--dir`（或元数据页「检查格式」）报告
+  文件名合法性、容器可解析、标签缺失、`covr/APIC/picture` 的声明 MIME 与实际图片头是否一致。
+
 ## 功能清单
 
 **分页工具集（新）**
@@ -169,6 +186,7 @@ run_tool_cli.bat cover  --file song.flac                            :: 封面候
 run_tool_cli.bat meta   --file song.m4a --rename                    :: 元数据还原（可改名）
 run_tool_cli.bat post   --file song.m4a                             :: 下载后交互（歌词→元数据）
 run_tool_cli.bat am-search "贝加尔湖畔 李健"                        :: 调试 AM 搜索
+run_tool_cli.bat check  --dir "D:\Music\lx.music"                 :: 检查元数据/封面/文件名格式
 run_tool_cli.bat fix-ttml --root "D:\Music"                       :: 预览翻译 span 顺序问题
 run_tool_cli.bat fix-ttml --root "D:\Music" --apply               :: 备份后修正旧 TTML
 

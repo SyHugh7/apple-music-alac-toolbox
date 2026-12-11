@@ -12,11 +12,16 @@ from . import meta as META
 def apply_cover(song, cfg: dict, http=None, log=print,
                 no_confirm: bool = False,
                 also_file: bool | None = None,
-                entries=None) -> tuple[bool, str]:
+                entries=None, decisions: dict | None = None) -> tuple[bool, str]:
     if entries is None:
         entries = COV.find_covers(song, cfg, http, log=log)
     if not entries:
         msg = "没找到封面"
+        log("    " + msg)
+        return False, msg
+    decision = cover_decision(song, cfg, decisions, no_confirm, log)
+    if decision == "skip":
+        msg = "已有封面，按选择不替换"
         log("    " + msg)
         return False, msg
     columns = COV.build_cover_columns(entries)
@@ -29,13 +34,42 @@ def apply_cover(song, cfg: dict, http=None, log=print,
             return False, "已跳过封面"
         picks = (result.get("picks") or {}).get("cover") or {}
     ok, msg = COV.apply_cover_pick(song, columns, picks, cfg, http,
-                                   also_file=also_file, log=log)
+                                   also_file=also_file, log=log, decision=decision)
     log("    " + msg)
     return ok, msg
 
 
+def cover_decision(song, cfg: dict, decisions: dict | None,
+                    no_confirm: bool, log=print) -> str:
+    """已有内嵌封面时：不替换 / 覆盖 / 替换+.bak。"""
+    from pathlib import Path
+
+    from . import conflict as CF
+
+    audio = Path(song.audio)
+    if not COV.has_cover(audio):
+        return "over"
+    decisions = decisions if decisions is not None else {}
+    if no_confirm:
+        return "over"
+    m = CF.mode(cfg)
+    if m in ("always", "never"):
+        return "over" if m == "always" else "skip"
+    if decisions.get("_batch") in CF.CHOICES:
+        return decisions["_batch"]
+    if decisions.get("cover") in CF.CHOICES:
+        return decisions["cover"]
+    got = CF.ask([{"key": "cover", "label": "内嵌封面", "path": str(audio),
+                   "old": "（当前已有内嵌封面）", "new": "（将写入新封面）",
+                   "binary": True}],
+                 song, cfg, header="保存前确认：内嵌封面会被替换")
+    decisions.update(got)
+    return got.get("cover") or got.get("_batch") or "skip"
+
+
 def apply_meta_fields(song, cfg: dict, fields: list[dict], log=print,
-                      no_confirm: bool = False, rename: bool = False) -> int:
+                      no_confirm: bool = False, rename: bool = False,
+                      cover_decision: str = "over") -> int:
     """已经预取好 fields：只弹确认页/应用，不再检索。"""
     if not fields:
         log("    没有元数据候选")
@@ -55,13 +89,15 @@ def apply_meta_fields(song, cfg: dict, fields: list[dict], log=print,
     if not picked:
         log("    没有勾选字段")
         return 1
-    for line in META.apply_fields(song, picked, cfg, rename=rename, log=log):
+    for line in META.apply_fields(song, picked, cfg, rename=rename, log=log,
+                                 cover_decision=cover_decision):
         log("    " + line)
     return 0
 
 
 def apply_meta(song, cfg: dict, log=print, no_confirm: bool = False,
-               rename: bool = False, fields=None) -> int:
+               rename: bool = False, fields=None,
+               cover_decision: str = "over") -> int:
     if fields is None:
         hits = META.collect_meta(song, cfg, log=log)
         if not hits:
@@ -69,4 +105,5 @@ def apply_meta(song, cfg: dict, log=print, no_confirm: bool = False,
             return 2
         fields = META.build_fields(song, hits, cfg)
     return apply_meta_fields(song, cfg, fields, log=log,
-                             no_confirm=no_confirm, rename=rename)
+                             no_confirm=no_confirm, rename=rename,
+                             cover_decision=cover_decision)

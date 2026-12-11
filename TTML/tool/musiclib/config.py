@@ -48,11 +48,13 @@ DEFAULTS: dict = {
         "write_lrc": True,
         "write_ttml": True,
         "write_translate": True,
+        "translate_sources": ["netease", "qq", "am", "existing"],
         "confirm": "always",          # always | multiple | manual
         "theme": "dark",              # dark | light | auto
         "lazy": "first",              # 勾选“我懒得看了”时：first（选第一）| skip_low（低置信跳过）| skip
         "lazy_min_score": 0.62,
         "skip_existing": True,
+        "overwrite": "ask",           # ask | always | never（写盘前有旧文件时）
         "backup": True,
         "cover_backup": False,     # 封面写入默认不整份备份音频（无损歌很大）
         "cover_file": False,       # 是否额外写封面文件；平铺目录用 <歌名>.cover.jpg

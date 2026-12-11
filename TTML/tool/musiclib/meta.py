@@ -395,7 +395,8 @@ def _rename(song, new_title: str, cfg: dict, log=print) -> str:
 
 
 def apply_fields(song, fields: dict, cfg: dict | None = None,
-                 rename: bool = False, log=print) -> list[str]:
+                 rename: bool = False, log=print,
+                 cover_decision: str = "over") -> list[str]:
     """fields: {key: {source, value}}（来自确认页）。返回日志行。"""
     cfg = cfg or C.load()
     audio = Path(song.audio)
@@ -405,7 +406,7 @@ def apply_fields(song, fields: dict, cfg: dict | None = None,
 
     cover_url = (fields.get("cover") or {}).get("value") if fields.get("cover") else ""
     if cover_url:
-        ok, msg = COVER.write_cover(song, cover_url, cfg)
+        ok, msg = COVER.write_cover(song, cover_url, cfg, decision=cover_decision)
         msgs.append(msg)
         if not ok:
             log("    " + msg)

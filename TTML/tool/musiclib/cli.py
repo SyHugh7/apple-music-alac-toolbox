@@ -114,7 +114,8 @@ def cmd_lyrics(args, cfg: dict) -> int:
     written = write_lyrics(song, cfg, ttml_entry, lrc_entry, log=print,
                            force=bool(getattr(args, "force", False)),
                            enabled=flags or None,
-                           translate=bool(flags.get("translate", True)))
+                           translate=bool(flags.get("translate", True)),
+                           overrides=result.get("edited"))
     print("已写入：")
     for p in written:
         print("  " + str(p))
@@ -154,7 +155,8 @@ def cmd_post(args, cfg: dict) -> int:
                 flags = result.get("write") or {}
                 written = write_lyrics(song, cfg, ttml_entry, lrc_entry, log=print,
                                        force=True, enabled=flags or None,
-                                       translate=bool(flags.get("translate", True)))
+                                       translate=bool(flags.get("translate", True)),
+                                       overrides=result.get("edited"))
                 print("歌词已写入：")
                 for p in written:
                     print("  " + str(p))
@@ -249,6 +251,28 @@ def cmd_meta(args, cfg: dict) -> int:
     return 0
 
 
+def cmd_check(args, cfg: dict) -> int:
+    from . import checkmeta as CM
+
+    paths = []
+    if args.file:
+        paths.append(Path(args.file))
+    if args.dir:
+        root = Path(args.dir)
+        if root.exists():
+            paths += [p for p in root.rglob("*")
+                      if p.is_file() and p.suffix.lower() in CM.AUDIO_EXTS]
+    if not paths:
+        print("没有要检查的文件（用 --file 或 --dir）")
+        return 2
+    results = CM.check_many(paths)
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        print(CM.summarize(results))
+    return 0 if all(r["ok"] for r in results) else 1
+
+
 def cmd_fix_ttml(args, cfg: dict) -> int:
     from .translate import normalize_order
     root = Path(args.root)
@@ -328,6 +352,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-confirm", action="store_true")
     p.add_argument("--rename", action="store_true")
     p.set_defaults(func=cmd_meta)
+
+    p = sub.add_parser("check", help="检查元数据/封面/文件名格式（只报告，不改）")
+    p.add_argument("--file", default="")
+    p.add_argument("--dir", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("fix-ttml", help="修正 TTML 里 translation span 的顺序")
     p.add_argument("--root", default=r"D:\Music")

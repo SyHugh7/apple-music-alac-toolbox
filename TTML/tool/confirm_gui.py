@@ -68,7 +68,16 @@ class ConfirmApp:
         self.root = root
         self.job = job
         self.out = out_path
-        self.pal = theme.apply(root, C.load())
+        self.cfg = C.load()
+        self.pal = theme.apply(root, self.cfg)
+        # 歌词编辑：原始内容 / 工作区 / 每个（来源+翻译+候选）的编辑缓存
+        self.orig: dict[str, str] = {}
+        self.raw_views: dict[str, object] = {}
+        self.work_views: dict[str, object] = {}
+        self.status_labels: dict[str, object] = {}
+        self.edit_cache: dict[tuple, str] = {}
+        self.edit_key: dict[str, tuple | None] = {}
+        self._hl_job: dict[str, str] = {}
         self.song = job.get("song") or {}
         self.kind = job.get("kind", "lyrics")
         self.columns = job.get("columns") or []
@@ -107,8 +116,9 @@ class ConfirmApp:
         artist = self.song.get("artist") or ""
         tk.Label(head, text=f"{title}  —  {artist}", font=("Microsoft YaHei UI", 13, "bold"),
                  bg=pal["bg"], fg=pal["fg"], anchor="w").pack(side="left", padx=12, pady=8)
-        hint = ("歌词：上面选源，中间选格式，下面看 .ttml/.lrc 文件本体" if self.kind == "lyrics"
-                else ("封面" if self.kind == "cover" else "元数据"))
+        hint = ("歌词：上面选源，中间选格式，下面在「工作区」改文件（编辑会落盘）" if self.kind == "lyrics"
+                else ("封面" if self.kind == "cover" else
+                      ("旧文件会按你的选择处理（每页一个文件）" if self.kind == "replace" else "元数据")))
         tk.Label(head, text=hint, font=FONT_SMALL, fg=pal["sub"], bg=pal["bg"]).pack(
             side="left", padx=8, pady=(12, 0))
 
@@ -130,15 +140,18 @@ class ConfirmApp:
             self._build_columns(self.column_area)
             self._build_selectbar(self.select_bar)
             self._build_preview(preview)
+        elif self.kind == "replace":
+            self._build_replace(body)
         else:
             self._build_columns(body)
 
         bar = tk.Frame(self.root, bg=pal["bg"])
         bar.pack(fill="x", padx=8, pady=8)
         self.lazy_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(bar, text="我懒得看了（默认第一）", variable=self.lazy_var,
-                       font=FONT, bg=pal["bg"], fg=pal["fg"],
-                       selectcolor=pal["panel"]).pack(side="left", padx=(4, 12))
+        if self.kind != "replace":
+            tk.Checkbutton(bar, text="我懒得看了（默认第一）", variable=self.lazy_var,
+                           font=FONT, bg=pal["bg"], fg=pal["fg"],
+                           selectcolor=pal["panel"]).pack(side="left", padx=(4, 12))
         if self.kind == "lyrics":
             self.var_also_cover = tk.BooleanVar(value=False)
             self.var_also_meta = tk.BooleanVar(value=False)
@@ -155,9 +168,12 @@ class ConfirmApp:
             self._update_cover_label()
 
         ttk.Button(bar, text="打开歌曲目录", command=self.open_song_dir).pack(side="right", padx=4)
-        ttk.Button(bar, text="确认 (Enter)", command=self.on_accept).pack(side="right", padx=4)
-        ttk.Button(bar, text="跳过 (Esc)", command=self.on_skip).pack(side="right", padx=4)
-        ttk.Button(bar, text="我已手动处理", command=self.on_manual).pack(side="right", padx=4)
+        ttk.Button(bar, text="确认替换 (Enter)" if self.kind == "replace" else "确认 (Enter)",
+                   command=self.on_accept).pack(side="right", padx=4)
+        ttk.Button(bar, text="全部不替换 (Esc)" if self.kind == "replace" else "跳过 (Esc)",
+                   command=self.on_skip).pack(side="right", padx=4)
+        if self.kind != "replace":
+            ttk.Button(bar, text="我已手动处理", command=self.on_manual).pack(side="right", padx=4)
 
         if self.kind == "lyrics":
             self._refresh_preview()
@@ -197,7 +213,11 @@ class ConfirmApp:
                        font=FONT, bg=pal["bg"], fg=pal["fg"], selectcolor=pal["panel"],
                        command=self._update_hint).pack(side="left", padx=(0, 10))
         self.var_translate = tk.BooleanVar(value=bool(write_def.get("translate", True)))
-        tk.Checkbutton(row1, text="翻译", variable=self.var_translate,
+        tsrc = self.job.get("translate_source") or ""
+        tlabel = {"netease": "网易云", "qq": "QQ", "am": "Apple Music",
+                  "existing": "旧文件"}.get(tsrc, tsrc)
+        tk.Checkbutton(row1, text=f"翻译（{tlabel}）" if tlabel else "翻译",
+                       variable=self.var_translate,
                        font=FONT, bg=pal["bg"], fg=pal["fg"], selectcolor=pal["panel"],
                        command=self._refresh_preview).pack(side="left", padx=(0, 10))
 
@@ -308,7 +328,86 @@ class ConfirmApp:
                 tk.Label(card, text="⚠ " + cand["warning"], font=FONT_SMALL,
                          fg=pal["warning"], bg=pal["panel"], wraplength=320,
                          anchor="w", justify="left").pack(fill="x", anchor="w")
+            if self.kind == "cover":
+                self._build_cover_info(card, cand)
             card.bind("<Button-1>", lambda _e, s=source, n=i: self._select(s, n))
+
+    def _build_cover_info(self, card, cand: dict):
+        """封面候选的「更多信息」：尺寸/格式/体积/来源/分数/URL。"""
+        import tkinter as tk
+        import webbrowser
+
+        pal = self.pal
+        info = cand.get("info") or {}
+        w, h = int(info.get("width") or 0), int(info.get("height") or 0)
+        size = int(info.get("bytes") or 0)
+        ext = str(info.get("ext") or "").upper()
+        url = str(info.get("url") or cand.get("url") or "")
+        btn = tk.Button(card, text="更多信息 ▸", font=FONT_SMALL, relief="flat",
+                        bd=0, bg=pal["panel"], fg=pal["accent"], anchor="w",
+                        activebackground=pal["panel"], cursor="hand2")
+        btn.pack(fill="x", anchor="w")
+        details = tk.Frame(card, bg=pal["panel"])
+
+        rows = []
+        if w and h:
+            small = "  ⚠ 偏小" if (w < 600 or h < 600) else ""
+            rows.append(f"尺寸：{w}×{h}{small}")
+        else:
+            rows.append("尺寸：未知（未下载成功？）")
+        rows.append(f"格式：{ext or '?'}    体积：{_size(size) if size else '?'}")
+        rows.append(f"来源：{cand.get('label') or cand.get('source')}"
+                    f"    匹配：{float(cand.get('score') or 0):.2f}")
+        tk.Label(details, text="\n".join(rows), font=FONT_SMALL, fg=pal["sub"],
+                 bg=pal["panel"], justify="left", anchor="w",
+                 wraplength=320).pack(fill="x")
+        if url:
+            tk.Label(details, text=url, font=FONT_SMALL, fg=pal["accent"],
+                     bg=pal["panel"], justify="left", anchor="w",
+                     wraplength=320).pack(fill="x", pady=(2, 0))
+        act = tk.Frame(details, bg=pal["panel"])
+        act.pack(fill="x", pady=(3, 0))
+        if url:
+            tk.Button(act, text="打开原图", font=FONT_SMALL, relief="flat", bd=0,
+                      bg=pal["panel"], fg=pal["accent"],
+                      activebackground=pal["panel"],
+                      command=lambda u=url: webbrowser.open(u)).pack(side="left")
+            tk.Button(act, text="复制 URL", font=FONT_SMALL, relief="flat", bd=0,
+                      bg=pal["panel"], fg=pal["accent"],
+                      activebackground=pal["panel"],
+                      command=lambda u=url: self._copy(u)).pack(side="left", padx=8)
+        preview = cand.get("preview") or {}
+        if preview.get("path"):
+            tk.Button(act, text="系统看图", font=FONT_SMALL, relief="flat", bd=0,
+                      bg=pal["panel"], fg=pal["accent"],
+                      activebackground=pal["panel"],
+                      command=lambda p=preview["path"]: self._open_file(p)).pack(side="left")
+
+        def toggle():
+            if details.winfo_ismapped():
+                details.pack_forget()
+                btn.configure(text="更多信息 ▸")
+            else:
+                details.pack(fill="x", anchor="w")
+                btn.configure(text="更多信息 ▾")
+
+        btn.configure(command=toggle)
+
+    def _copy(self, text: str):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+
+    @staticmethod
+    def _open_file(path: str):
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)                 # noqa: S606
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception:                          # noqa: BLE001
+            pass
 
     def _build_preview(self, parent):
         import tkinter as tk
@@ -316,24 +415,329 @@ class ConfirmApp:
 
         nb = ttk.Notebook(parent)
         nb.pack(fill="both", expand=True)
-        self.ttml_view = self._text_tab(nb, "TTML 文件（原始 XML）")
-        self.lrc_view = self._text_tab(nb, "LRC 文件（原始文本）")
-        nb.select(1)                       # 默认显示更易读的 LRC 本体
+        self.preview_nb = nb
+        for kind, title in (("lrc", "LRC 文件"), ("ttml", "TTML 文件")):
+            page = ttk.Frame(nb)
+            nb.add(page, text=title)
+            self._build_editor_page(page, kind)
+        nb.select(0)                       # 默认显示更易读的 LRC
 
-    def _text_tab(self, nb, title: str):
+    def _build_editor_page(self, parent, kind: str):
+        """左：文件原始内容（只读）；右：工作区（可编辑，写盘用它）。"""
         import tkinter as tk
         from tkinter import ttk
 
-        frame = ttk.Frame(nb)
-        nb.add(frame, text=title)
-        txt = tk.Text(frame, wrap="word", font=FONT_MONO, bg="#1b1f24", fg="#d8e0e8",
-                      insertbackground="#d8e0e8", state="normal")
-        sb = ttk.Scrollbar(frame, orient="vertical", command=txt.yview)
-        txt.configure(yscrollcommand=sb.set)
-        txt.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        txt.configure(state="disabled")
-        return txt
+        pal = self.pal
+        bar = tk.Frame(parent, bg=pal["bg"])
+        bar.pack(fill="x", pady=(2, 2))
+        tk.Label(bar, text="文件原始内容", font=FONT_SMALL, fg=pal["sub"],
+                 bg=pal["bg"]).pack(side="left")
+        tk.Label(bar, text="可在「工作区」修改，工作区的编辑会被保存",
+                 font=FONT_SMALL, fg=pal["sub"], bg=pal["bg"]).pack(side="left", padx=8)
+        ttk.Button(bar, text="恢复原始", command=lambda k=kind: self._restore(k)).pack(side="right")
+
+        paned = tk.PanedWindow(parent, orient="horizontal", sashwidth=7, bd=0,
+                               bg=pal["border"], sashrelief="flat")
+        paned.pack(fill="both", expand=True)
+        left_box = tk.LabelFrame(paned, text="原始文件（只读）", bg=pal["bg"],
+                                 fg=pal["fg"], bd=1, relief="groove", padx=2, pady=2)
+        right_box = tk.LabelFrame(paned, text="工作区（可编辑，写盘用这里）", bg=pal["bg"],
+                                  fg=pal["fg"], bd=1, relief="groove", padx=2, pady=2)
+        paned.add(left_box, minsize=160, stretch="always")
+        paned.add(right_box, minsize=220, stretch="always")
+
+        def _new_editor(box, editable: bool):
+            wrap = tk.Frame(box, bg=pal["bg"])
+            wrap.pack(fill="both", expand=True)
+            txt = tk.Text(wrap, wrap="word", font=FONT_MONO, undo=editable, maxundo=200,
+                          bg=pal["panel2"], fg=pal["fg"], insertbackground=pal["fg"],
+                          relief="flat", padx=6, pady=4, highlightthickness=0,
+                          state="normal")
+            sb = ttk.Scrollbar(wrap, orient="vertical", command=txt.yview)
+            txt.configure(yscrollcommand=sb.set)
+            txt.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+            if not editable:
+                txt.configure(state="disabled")
+            else:
+                txt.bind("<<Modified>>", lambda _e, k=kind: self._on_edit_modified(k))
+            return txt
+
+        self.raw_views[kind] = _new_editor(left_box, editable=False)
+        self.work_views[kind] = _new_editor(right_box, editable=True)
+        self.status_labels[kind] = tk.Label(right_box, text="", anchor="w", justify="left",
+                                            font=FONT_SMALL, fg=pal["sub"], bg=pal["bg"])
+        self.status_labels[kind].pack(fill="x", padx=4, pady=(2, 0))
+
+    # ---- replace：旧文件替换确认（一个窗口内分页）----
+    def _build_replace(self, parent):
+        import tkinter as tk
+        from tkinter import ttk
+
+        pal = self.pal
+        items = self.job.get("items") or []
+        nb = ttk.Notebook(parent)
+        nb.pack(fill="both", expand=True)
+        self.replace_vars: dict[str, object] = {}
+        for it in items:
+            key = str(it.get("key") or it.get("label") or "file")
+            page = ttk.Frame(nb)
+            nb.add(page, text=it.get("label") or key)
+            self._build_replace_page(page, key, it)
+        if not items:
+            tk.Label(parent, text="没有需要替换的旧文件", font=FONT,
+                     bg=pal["bg"], fg=pal["sub"]).pack(pady=20)
+        self.var_batch = tk.BooleanVar(value=False)
+        tk.Checkbutton(parent, text="本批全部使用此选择（本次运行内不再询问）",
+                       variable=self.var_batch, font=FONT, bg=pal["bg"], fg=pal["fg"],
+                       selectcolor=pal["panel"]).pack(anchor="w", pady=(6, 0))
+
+    def _build_replace_page(self, parent, key: str, it: dict):
+        import tkinter as tk
+        from tkinter import ttk
+
+        pal = self.pal
+        info = tk.Frame(parent, bg=pal["bg"])
+        info.pack(fill="x", pady=2)
+        path = str(it.get("path") or "")
+        old = str(it.get("old") or "")
+        new = str(it.get("new") or "")
+        binary = bool(it.get("binary"))
+        if key == "ttml" and not binary:
+            old, new = self._xml_pretty(old), self._xml_pretty(new)
+        tk.Label(info, text=f"目标：{path}", font=FONT_SMALL, fg=pal["sub"],
+                 bg=pal["bg"], anchor="w").pack(fill="x")
+        tk.Label(info, text=("二进制内容（仅显示说明）" if binary else
+                             f"旧 {len(old.splitlines())} 行 / 新 {len(new.splitlines())} 行"),
+                 font=FONT_SMALL, fg=pal["sub"], bg=pal["bg"], anchor="w").pack(fill="x")
+
+        paned = tk.PanedWindow(parent, orient="horizontal", sashwidth=7, bd=0,
+                               bg=pal["border"], sashrelief="flat")
+        paned.pack(fill="both", expand=True, pady=(2, 2))
+        left_box = tk.LabelFrame(paned, text="原始文件（当前）", bg=pal["bg"],
+                                 fg=pal["fg"], bd=1, relief="groove", padx=2, pady=2)
+        right_box = tk.LabelFrame(paned, text="将要替换（不同处高亮）", bg=pal["bg"],
+                                  fg=pal["fg"], bd=1, relief="groove", padx=2, pady=2)
+        paned.add(left_box, minsize=200, stretch="always")
+        paned.add(right_box, minsize=200, stretch="always")
+
+        def _ro(box):
+            wrap = tk.Frame(box, bg=pal["bg"])
+            wrap.pack(fill="both", expand=True)
+            txt = tk.Text(wrap, wrap="word", font=FONT_MONO, bg=pal["panel2"],
+                          fg=pal["fg"], relief="flat", padx=6, pady=4,
+                          highlightthickness=0)
+            sb = ttk.Scrollbar(wrap, orient="vertical", command=txt.yview)
+            txt.configure(yscrollcommand=sb.set)
+            txt.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+            return txt
+
+        self._fill_diff(_ro(left_box), _ro(right_box), old, new, binary)
+
+        var = tk.StringVar(value="backup")
+        self.replace_vars[key] = var
+        row = tk.Frame(parent, bg=pal["bg"])
+        row.pack(fill="x", pady=(4, 0))
+        for val, text in (("skip", "不替换"), ("over", "覆盖"),
+                          ("backup", "替换 + .bak")):
+            tk.Radiobutton(row, text=text, variable=var, value=val, font=FONT,
+                           bg=pal["bg"], fg=pal["fg"],
+                           selectcolor=pal["panel"]).pack(side="left", padx=(0, 14))
+        tk.Label(row, text="替换 + .bak：旧文件改名为 x.bak / x.bak1 / x.bak2 …",
+                 font=FONT_SMALL, fg=pal["sub"], bg=pal["bg"]).pack(side="left", padx=6)
+
+    @staticmethod
+    def _xml_pretty(text: str) -> str:
+        return text.replace("><", ">\n<")
+
+    def _fill_diff(self, left, right, old: str, new: str, binary: bool = False):
+        import difflib
+
+        cols = self._hl_colors()
+        for txt, text in ((left, old), (right, new)):
+            txt.configure(state="normal")
+            txt.delete("1.0", "end")
+            txt.insert("1.0", text)
+            for tag in ("del", "add", "chg"):
+                txt.tag_configure(tag, foreground=cols[tag])
+            txt.configure(state="disabled")
+        if binary:
+            return
+        sm = difflib.SequenceMatcher(None, old.splitlines(), new.splitlines())
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "equal":
+                continue
+            tag = "chg" if op == "replace" else ("del" if op == "delete" else "add")
+            if i2 > i1:
+                left.tag_add(tag, f"{i1 + 1}.0", f"{i2}.end")
+            if j2 > j1:
+                right.tag_add(tag, f"{j1 + 1}.0", f"{j2}.end")
+
+    # ---- 语法高亮 / 校验（只显示，不改内容）----
+    def _hl_colors(self) -> dict:
+        dark = theme.is_dark(self.cfg)
+        return {
+            "ts": "#6cb6ff" if dark else "#0b64c4",
+            "meta": "#c792ea" if dark else "#7b2d8e",
+            "tag": "#8fbcbb" if dark else "#0f6f62",
+            "attr": "#ecc48d" if dark else "#9a5b00",
+            "value": "#a3be8c" if dark else "#2e7d32",
+            "err": "#ff6b6b" if dark else "#c62828",
+            "warn": "#e0b050" if dark else "#a05a00",
+            "del": "#ff8a8a" if dark else "#b71c1c",
+            "add": "#7bd88f" if dark else "#1b5e20",
+            "chg": "#ffd479" if dark else "#8a5a00",
+            "ok": self.pal["ok"],
+        }
+
+    def _set_view(self, kind: str, txt, text: str, readonly: bool):
+        txt.configure(state="normal")
+        txt.delete("1.0", "end")
+        txt.insert("1.0", text)
+        self._highlight_text(kind, txt)
+        txt.edit_modified(False)
+        txt.configure(state="disabled" if readonly else "normal")
+
+    def _highlight_text(self, kind: str, txt):
+        cols = self._hl_colors()
+        for tag in ("ts", "meta", "tag", "attr", "value"):
+            txt.tag_remove(tag, "1.0", "end")
+            txt.tag_configure(tag, foreground=cols[tag])
+        content = txt.get("1.0", "end-1c")
+        for tag, start, end in self._hl_spans(kind, content):
+            try:
+                txt.tag_add(tag, f"1.0+{start}c", f"1.0+{end}c")
+            except Exception:                          # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _hl_spans(kind: str, content: str) -> list[tuple[str, int, int]]:
+        spans: list[tuple[str, int, int]] = []
+        if kind == "lrc":
+            ts = re.compile(r"^\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]")
+            meta = re.compile(r"^\[[A-Za-z][A-Za-z0-9#_-]*:[^\]]*\]")
+            pos = 0
+            for line in content.split("\n"):
+                m = ts.match(line)
+                if m:
+                    spans.append(("ts", pos, pos + m.end()))
+                else:
+                    mm = meta.match(line)
+                    if mm:
+                        spans.append(("meta", pos, pos + mm.end()))
+                pos += len(line) + 1
+            return spans
+        for m in re.finditer(r"<[^>]+>", content):
+            spans.append(("tag", m.start(), m.end()))
+            base = m.start()
+            for a in re.finditer(r'([\w:.-]+)(="[^"]*")', m.group(0)):
+                spans.append(("attr", base + a.start(1), base + a.end(1)))
+                spans.append(("value", base + a.start(2), base + a.end(2)))
+        return spans
+
+    def _on_edit_modified(self, kind: str):
+        txt = self.work_views.get(kind)
+        if txt is None or not txt.edit_modified():
+            return
+        txt.edit_modified(False)
+        job = self._hl_job.get(kind)
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except Exception:                          # noqa: BLE001
+                pass
+        self._hl_job[kind] = self.root.after(
+            220, lambda k=kind: self._refresh_highlight(k))
+
+    def _refresh_highlight(self, kind: str):
+        txt = self.work_views.get(kind)
+        if txt is None:
+            return
+        text = txt.get("1.0", "end-1c")
+        self._highlight_text(kind, txt)
+        self._validate(kind, text)
+
+    def _validate(self, kind: str, text: str) -> None:
+        """校验并显示 err/warn；只做高亮提示，不阻止保存、不改内容。"""
+        issues: list[tuple[str, int, str]] = []
+        if not text.strip():
+            self._show_issues(kind, [("warn", 0, "内容为空（该格式不会写入）")])
+            return
+        if kind == "lrc":
+            ts = re.compile(r"^\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+            meta = re.compile(r"^\[[A-Za-z][A-Za-z0-9#_-]*:[^\]]*\]")
+            prev, seen, n_ts = -1, {}, 0
+            for i, line in enumerate(text.split("\n"), 1):
+                if not line.strip():
+                    continue
+                m = ts.match(line)
+                if m:
+                    n_ts += 1
+                    frac = int((m.group(3) or "0").ljust(3, "0")[:3])
+                    t = int(m.group(1)) * 60000 + int(m.group(2)) * 1000 + frac
+                    if t < prev:
+                        issues.append(("warn", i, "时间戳倒退"))
+                    prev = t
+                    if t in seen:
+                        issues.append(("warn", i, f"与第 {seen[t]} 行时间戳重复"))
+                    seen.setdefault(t, i)
+                elif meta.match(line):
+                    continue
+                elif line.lstrip().startswith("["):
+                    issues.append(("warn", i, "无法识别的时间戳/标签格式"))
+            if not n_ts:
+                issues.append(("err", 0, "没有任何 [mm:ss] 时间戳行"))
+        else:
+            try:
+                import xml.etree.ElementTree as ET
+                root = ET.fromstring(text)
+            except ET.ParseError as e:
+                line = (getattr(e, "position", None) or (0, 0))[0]
+                issues.append(("err", line, f"XML 解析失败：{e}"))
+            except Exception as e:                     # noqa: BLE001
+                issues.append(("err", 0, f"XML 解析失败：{e}"))
+            else:
+                ps = [el for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "p"]
+                if not ps:
+                    issues.append(("warn", 0, "没有 <p> 歌词行"))
+                bad = [el for el in ps if el.get("begin") is None or el.get("end") is None]
+                if bad:
+                    issues.append(("warn", 0, f"{len(bad)} 个 <p> 缺 begin/end"))
+        self._show_issues(kind, issues)
+
+    def _show_issues(self, kind: str, issues: list[tuple[str, int, str]]):
+        label = self.status_labels.get(kind)
+        if label is None:
+            return
+        cols = self._hl_colors()
+        if not issues:
+            label.configure(text="✓ 校验：无问题", fg=cols["ok"])
+            return
+        level, line, msg = issues[0]
+        more = f"（共 {len(issues)} 条）" if len(issues) > 1 else ""
+        head = f"第 {line} 行：" if line else ""
+        prefix = "✗" if level == "err" else "⚠"
+        label.configure(text=f"{prefix} {head}{msg}{more}",
+                        fg=cols["err"] if level == "err" else cols["warn"])
+
+    def _restore(self, kind: str):
+        key = self.edit_key.get(kind)
+        if key is not None:
+            self.edit_cache.pop(key, None)
+        text = self.orig.get(kind, "")
+        txt = self.work_views.get(kind)
+        if txt is not None:
+            self._set_view(kind, txt, text, readonly=False)
+            self._validate(kind, text)
+
+    def _cache_key(self, kind: str) -> tuple:
+        combo = self.combo_ttml if kind == "ttml" else self.combo_lrc
+        label = combo.get() if combo is not None else ""
+        col, _cand = self._selected_cand(kind)
+        idx = self.sel.get(col.get("source", "") if col else "", 0)
+        translate = bool(getattr(self, "var_translate", None) and self.var_translate.get())
+        return (label, idx, translate)
 
     def _build_meta(self, parent):
         import tkinter as tk
@@ -421,8 +825,11 @@ class ConfirmApp:
             if not cands:
                 break
             cand = cands[min(max(0, idx), len(cands) - 1)]
+            info = cand.get("info") or {}
+            wh = (f"  {info.get('width')}×{info.get('height')}"
+                  if info.get("width") else "")
             self.cover_label.configure(
-                text=f"使用封面：{col.get('label', src)} / {cand.get('summary', '')}")
+                text=f"使用封面：{col.get('label', src)} / {cand.get('summary', '')}{wh}")
             return
         self.cover_label.configure(text="未选择封面")
 
@@ -465,35 +872,49 @@ class ConfirmApp:
             return col, cands[min(idx, len(cands) - 1)]
         return None, None
 
-    def _refresh_preview(self):
+    def _refresh_preview(self, force: bool = False):
         if self.kind != "lyrics":
             return
-        for kind, widget in (("ttml", getattr(self, "ttml_view", None)),
-                             ("lrc", getattr(self, "lrc_view", None))):
-            if widget is None:
+        for kind in ("lrc", "ttml"):
+            raw = self.raw_views.get(kind)
+            work = self.work_views.get(kind)
+            if raw is None or work is None:
+                continue
+            new_key = self._cache_key(kind)
+            old_key = self.edit_key.get(kind)
+            cur = work.get("1.0", "end-1c")
+            if old_key is not None and cur != self.orig.get(kind, ""):
+                self.edit_cache[old_key] = cur      # 切换来源时暂存编辑
+            if not force and old_key == new_key:
                 continue
             col, cand = self._selected_cand(kind)
             payload = (cand or {}).get("payload") or {}
             translate = bool(getattr(self, "var_translate", None) and self.var_translate.get())
-            key = kind if translate else kind + "_plain"
-            text = payload.get(key) or payload.get(kind) or ""
-            if not cand:
-                body = "（没有该格式的候选）"
-            else:
-                body = text if text.strip() else "（空文件）"
-            if kind == "ttml" and text.strip():
-                body = text.replace("><", ">\n<")     # 仅显示排版
-            note = "提示：这里就是最终写进歌曲目录/聚合目录的内容"
-            if kind == "ttml":
-                note += "（显示时在标签间换行便于阅读，文件本体不变）"
-            header = (f"来源：{col.get('label') if col else '-'}    "
-                      f"候选：{(cand or {}).get('summary', '-')}\n"
-                      f"大小：{_size(len(text.encode('utf-8')) if text else 0)}    {note}\n"
-                      + "─" * 100 + "\n")
-            widget.configure(state="normal")
-            widget.delete("1.0", "end")
-            widget.insert("1.0", header + body)
-            widget.configure(state="disabled")
+            pkey = kind if translate else kind + "_plain"
+            text = payload.get(pkey) or payload.get(kind) or ""
+            self.orig[kind] = text
+            self.edit_key[kind] = new_key
+            shown = self.edit_cache.get(new_key)
+            right = text if shown is None or shown == text else shown
+            if right == text:
+                self.edit_cache.pop(new_key, None)
+            self._set_view(kind, raw, text, readonly=True)
+            self._set_view(kind, work, right, readonly=False)
+            self._validate(kind, right)
+
+    def _collect_edits(self) -> dict:
+        """工作区里改过的文本（与原文件不同才返回）。"""
+        out = {}
+        if self.kind != "lyrics":
+            return out
+        for kind in ("lrc", "ttml"):
+            work = self.work_views.get(kind)
+            if work is None:
+                continue
+            cur = work.get("1.0", "end-1c")
+            if cur != self.orig.get(kind, ""):
+                out[kind] = cur
+        return out
 
     def _pick_by_label(self, combo, kind: str) -> dict:
         if combo is None:
@@ -545,7 +966,8 @@ class ConfirmApp:
 
     def _finish(self, action: str, picks: dict, fields: dict | None = None,
                 lazy: bool = False, write: dict | None = None,
-                also: dict | None = None):
+                also: dict | None = None, edited: dict | None = None,
+                choices: dict | None = None, batch: bool = False):
         self.result = {"action": action, "picks": picks, "lazy": lazy}
         if fields:
             self.result["fields"] = fields
@@ -553,6 +975,12 @@ class ConfirmApp:
             self.result["write"] = write
         if also is not None:
             self.result["also"] = also
+        if edited:
+            self.result["edited"] = edited
+        if choices is not None:
+            self.result["choices"] = choices
+        if batch:
+            self.result["batch"] = True
         try:
             self.out.parent.mkdir(parents=True, exist_ok=True)
             self.out.write_text(json.dumps(self.result, ensure_ascii=False), encoding="utf-8")
@@ -562,6 +990,11 @@ class ConfirmApp:
 
     def on_accept(self):
         lazy = bool(self.lazy_var.get())
+        if self.kind == "replace":
+            choices = {k: v.get() for k, v in getattr(self, "replace_vars", {}).items()}
+            batch = bool(getattr(self, "var_batch", None) and self.var_batch.get())
+            self._finish("accept", {}, choices=choices, batch=batch)
+            return
         if self.kind == "meta":
             fields = {}
             for key, (chk, combo, cands) in self.meta_vars.items():
@@ -582,6 +1015,7 @@ class ConfirmApp:
             self._finish("accept", {}, fields=fields)
             return
         write = self._write_flags()
+        edited = self._collect_edits()
         also = None
         if self.kind == "lyrics":
             also = {"cover": bool(getattr(self, "var_also_cover", None)
@@ -598,13 +1032,14 @@ class ConfirmApp:
             if mode == "skip" or (mode == "skip_low" and self._is_low_confidence(picks)):
                 self._finish("skip", {}, lazy=True)
                 return
-            self._finish("accept", picks, lazy=True, write=write, also=also)
+            self._finish("accept", picks, lazy=True, write=write, also=also,
+                         edited=edited)
             return
         if self.kind == "lyrics":
             self._finish("accept", {
                 "ttml": self._pick_by_label(self.combo_ttml, "ttml"),
                 "lrc": self._pick_by_label(self.combo_lrc, "lrc"),
-            }, write=write, also=also)
+            }, write=write, also=also, edited=edited)
         else:
             self._finish("accept", self._default_picks())
 
@@ -673,6 +1108,14 @@ def _set_combo(combo, pick: dict, mapping: dict | None = None):
 def run_no_gui(job: dict) -> dict:
     print("=== 确认（无 GUI 模式）===")
     print(job.get("song", {}).get("title", ""), "—", job.get("song", {}).get("artist", ""))
+    if job.get("kind") == "replace":
+        items = job.get("items") or []
+        print("\n旧文件替换（无 GUI 回退：默认全部不替换）")
+        for it in items:
+            print(f"  {it.get('label') or it.get('key')}: {it.get('path')}")
+        return {"action": "accept",
+                "choices": {str(it.get("key")): "skip" for it in items},
+                "batch": True}
     for col in job.get("columns") or []:
         print(f"\n[{col.get('label')}]")
         for i, c in enumerate(col.get("candidates") or []):
@@ -712,6 +1155,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.lazy:
+        if job.get("kind") == "replace":
+            result = {"action": "accept",
+                      "choices": {str(it.get("key")): "backup"
+                                  for it in job.get("items") or []},
+                      "batch": True}
+            out.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            return 0
         wd = dict(job.get("write_defaults") or {"ttml": True, "lrc": True})
         wd.setdefault("translate", True)
         result = {"action": "accept", "picks": job.get("defaults") or {}, "lazy": True,

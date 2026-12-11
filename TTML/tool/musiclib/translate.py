@@ -213,3 +213,99 @@ def attach(lines: list[dict], trans: list[tuple[float, str]],
     return n
 
 
+
+
+# ------------------------------------------------------------------ more sources
+def fetch_qq(song, cfg: dict | None = None, http: Http | None = None,
+             log=print) -> list[tuple[float, str]]:
+    """QQ 音乐的 trans（与 QRC 同一次请求）。"""
+    http = http or Http(proxy=((cfg or {}).get("behavior") or {}).get("proxy", ""))
+    try:
+        prov = core.Qq(http)
+        cands = S.multi_search(lambda q: prov.search(q, 8), S.queries(song),
+                               min_results=6, exhaustive=True)
+    except Exception as e:                            # noqa: BLE001
+        log(f"    [翻译] QQ 搜索失败: {e}")
+        return []
+    if not cands:
+        return []
+    _best, ranked = core.pick_best(cands, song.title, song.artist, song.duration)
+    if not ranked or ranked[0].score < 0.45:
+        return []
+    try:
+        _raw, trans_raw, _roma = prov.fetch_all(ranked[0])
+    except Exception as e:                            # noqa: BLE001
+        log(f"    [翻译] QQ 拉取失败: {e}")
+        return []
+    if not trans_raw:
+        return []
+    rows = parse_lrc(trans_raw)
+    if not rows:
+        rows = [(l["start"], l["text"])
+                for l in core.parse_charlyric(trans_raw, "qrc")]
+    if rows:
+        log(f"    [翻译] QQ：{ranked[0].title} / {len(rows)} 行")
+    return rows
+
+
+def fetch_am(song, cfg: dict | None = None, http: Http | None = None,
+             log=print) -> list[tuple[float, str]]:
+    """Apple Music TTML 里自带的 x-translation（需要 zh-Hans 歌词）。"""
+    from .am import AmClient
+
+    cfg = cfg or {}
+    http = http or Http(proxy=(cfg.get("behavior") or {}).get("proxy", ""))
+    am = AmClient(http, cfg)
+    try:
+        cands = S.multi_search(lambda q: am.search(q, limit=6), S.queries(song),
+                               min_results=6)
+    except Exception as e:                            # noqa: BLE001
+        log(f"    [翻译] AM 搜索失败: {e}")
+        return []
+    if not cands:
+        return []
+    _best, ranked = core.pick_best(cands, song.title, song.artist, song.duration)
+    for cand in (ranked or [])[:3]:
+        try:
+            _ttml, parsed, _lrc = am.fetch_lyrics(cand)
+        except Exception:                             # noqa: BLE001
+            continue
+        rows = [(l.start, l.translation.strip()) for l in parsed.lines
+                if l.translation.strip() and not _is_credit_text(l.text)]
+        if rows:
+            log(f"    [翻译] Apple Music：{cand.title} / {len(rows)} 行")
+            return rows
+    return []
+
+
+FETCHERS = {"existing": None, "netease": fetch_netease,
+            "qq": fetch_qq, "am": fetch_am}
+
+
+def fetch(song, cfg: dict | None = None, http: Http | None = None,
+          log=print) -> tuple[list[tuple[float, str]], str]:
+    """按 behavior.translate_sources 顺序取第一份可用翻译。
+
+    返回 (rows, source)；source 是 netease / qq / am / existing / ""。
+    """
+    cfg = cfg or {}
+    order = (cfg.get("behavior") or {}).get("translate_sources") or \
+        ["netease", "qq", "am", "existing"]
+    for name in order:
+        name = str(name).strip()
+        if not name:
+            continue
+        try:
+            if name == "existing":
+                rows = fetch_existing(song, log)
+            else:
+                fn = FETCHERS.get(name)
+                if fn is None:
+                    continue
+                rows = fn(song, cfg, http, log)
+        except Exception as e:                        # noqa: BLE001
+            log(f"    [翻译] {name} 失败: {e}")
+            continue
+        if rows:
+            return rows, name
+    return [], ""

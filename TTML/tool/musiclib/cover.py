@@ -40,6 +40,10 @@ class CoverCandidate:
     cand: object = None
     image_path: str = ""
     warning: str = ""
+    image_w: int = 0
+    image_h: int = 0
+    image_bytes: int = 0
+    image_ext: str = ""
 
     @property
     def id(self) -> str:
@@ -65,6 +69,9 @@ class CoverCandidate:
             "warning": self.warning,
             "preview": {"type": "image", "path": self.image_path} if self.image_path
                        else {"type": "text", "text": self.url},
+            "info": {"width": self.image_w, "height": self.image_h,
+                     "bytes": self.image_bytes, "ext": self.image_ext,
+                     "score": self.score, "url": self.url},
             "payload": {"url": self.url},
         }
 
@@ -94,23 +101,27 @@ def _cache_path(url: str, ext: str, folder: Path) -> Path:
 
 
 def preview_image(http: Http, url: str, headers: dict | None = None,
-                  max_size: int = 320) -> str:
-    """下载并缩放成缩略图，返回本地路径（失败返回 ''）。"""
+                  max_size: int = 320) -> tuple[str, dict]:
+    """下载并缩放成缩略图，返回 (本地路径, 图片信息)；失败返回 ("", {})。"""
     try:
         data, ext = download_image(http, url, headers)
+        info = {"width": 0, "height": 0, "bytes": len(data), "ext": ext,
+                "mime": {"jpg": "image/jpeg", "png": "image/png",
+                         "webp": "image/webp"}.get(ext, "image/" + ext)}
         raw = _cache_path(url, ext, IMAGE_DIR.with_name("covers_raw"))
         raw.write_bytes(data)
         try:
             from PIL import Image
             im = Image.open(raw)
+            info["width"], info["height"] = im.size
             im.thumbnail((max_size, max_size))
             out = _cache_path(url, "jpg", PREVIEW_DIR)
             im.convert("RGB").save(out, "JPEG", quality=85)
-            return str(out)
+            return str(out), info
         except Exception:                            # noqa: BLE001
-            return str(raw)
+            return str(raw), info
     except Exception:                                # noqa: BLE001
-        return ""
+        return "", {}
 
 
 # ------------------------------------------------------------------ sources
@@ -271,7 +282,7 @@ def find_covers(song, cfg: dict | None = None, http: Http | None = None,
                 continue
             headers = {"Referer": "https://music.163.com"} if name == "netease" else (
                 {"Referer": "https://www.kugou.com/"} if name == "kugou" else {})
-            path = preview_image(http, url, headers)
+            path, info = preview_image(http, url, headers)
             low = bool((cand.extra or {}).get("low_confidence"))
             out.append(CoverCandidate(
                 source=name, label={"itunes": "iTunes", "am": "Apple Music",
@@ -279,6 +290,10 @@ def find_covers(song, cfg: dict | None = None, http: Http | None = None,
                                     "kugou": "酷狗"}.get(name, name),
                 score=cand.score, url=url, cand=cand, image_path=path,
                 warning="低置信，请核对" if low else "",
+                image_w=int(info.get("width") or 0),
+                image_h=int(info.get("height") or 0),
+                image_bytes=int(info.get("bytes") or 0),
+                image_ext=str(info.get("ext") or ""),
             ))
             log(f"    [{name}] {cand.title}  {cand.score:.2f}")
         time.sleep(float(beh.get("throttle") or 1.0) * 0.3)
@@ -315,13 +330,9 @@ def scan_no_cover(root: str | Path) -> list[core.Song]:
 
 
 def _backup_file(p: Path) -> Path | None:
-    if not p.exists():
-        return None
-    bak = p.with_name(p.name + ".bak")
-    if bak.exists():
-        bak = p.with_name(p.name + f".{int(time.time())}.bak")
-    bak.write_bytes(p.read_bytes())
-    return bak
+    """旧文件备份：x.m4a → x.m4a.bak → x.m4a.bak1 …（不移动原文件）。"""
+    from . import conflict as CF
+    return CF.backup_file(p)
 
 
 def _cover_file_path(audio: Path, ext: str) -> Path:
@@ -339,7 +350,8 @@ def _cover_file_path(audio: Path, ext: str) -> Path:
 
 
 def write_cover(song, url: str, cfg: dict | None = None, http: Http | None = None,
-                also_file: bool | None = None, log=print) -> tuple[bool, str]:
+                also_file: bool | None = None, log=print,
+                decision: str = "over") -> tuple[bool, str]:
     cfg = cfg or C.load()
     if also_file is None:
         also_file = bool((cfg.get("behavior") or {}).get("cover_file", False))
@@ -353,7 +365,11 @@ def write_cover(song, url: str, cfg: dict | None = None, http: Http | None = Non
     if len(data) < 1024:
         return False, "封面文件太小，可能不是图片"
     audio = Path(song.audio)
-    do_backup = bool((cfg.get("behavior") or {}).get("cover_backup", False))
+    from . import conflict as CF
+    if has_cover(audio) and decision == "skip":
+        log("    已有内嵌封面，按选择不替换")
+        return False, "已有内嵌封面，按选择不替换"
+    do_backup = decision == "backup" or bool((cfg.get("behavior") or {}).get("cover_backup", False))
     backup = _backup_file(audio) if do_backup else None
     try:
         if audio.suffix.lower() == ".m4a":
@@ -395,6 +411,13 @@ def write_cover(song, url: str, cfg: dict | None = None, http: Http | None = Non
 
     if also_file:
         dst = _cover_file_path(audio, ext)
+        if dst.exists():
+            if decision == "skip":
+                return True, f"封面已写入内嵌（{ext}，{len(data) // 1024} KB）；已有 {dst.name}，未替换"
+            if decision == "backup":
+                bak = CF.backup_file(dst)
+                if bak:
+                    log(f"    旧封面备份 → {bak.name}")
         dst.write_bytes(data)
         return True, f"封面已写入（{ext}, {len(data) // 1024} KB，附带 {dst.name}）"
     return True, f"封面已写入（{ext}, {len(data) // 1024} KB，仅内嵌）"
@@ -462,7 +485,7 @@ def best_cover_pick(columns: list[dict], entries: list[CoverCandidate] | None = 
 
 def apply_cover_pick(song, columns: list[dict], picks: dict, cfg: dict,
                      http: Http | None = None, also_file: bool | None = None,
-                     log=print) -> tuple[bool, str]:
+                     log=print, decision: str = "over") -> tuple[bool, str]:
     """picks 支持：
        {"source": "netease", "index": 0}  ← 新（跨列单选）
        {"netease": 0}                     ← 旧（每列一个）
@@ -481,7 +504,8 @@ def apply_cover_pick(song, columns: list[dict], picks: dict, cfg: dict,
     if isinstance(picks, dict) and picks.get("source"):
         url = _from(str(picks.get("source")), int(picks.get("index") or 0))
         if url:
-            return write_cover(song, url, cfg, http, also_file=also_file, log=log)
+            return write_cover(song, url, cfg, http, also_file=also_file, log=log,
+                               decision=decision)
         return False, "没有找到选中的封面"
     for col in columns:
         src = col.get("source", "")
@@ -489,7 +513,8 @@ def apply_cover_pick(song, columns: list[dict], picks: dict, cfg: dict,
             continue
         url = _from(src, int(picks.get(src) or 0))
         if url:
-            return write_cover(song, url, cfg, http, also_file=also_file, log=log)
+            return write_cover(song, url, cfg, http, also_file=also_file, log=log,
+                               decision=decision)
     return False, "没有选择封面"
 
 

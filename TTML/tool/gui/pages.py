@@ -17,6 +17,8 @@ from musiclib import job as J
 from musiclib import lyrics as L
 from musiclib import meta as META
 
+from .filters import FilterBar
+
 COLUMNS = {
     "lyrics": (("title", "标题", 320), ("artist", "艺术家", 180),
                ("dur", "时长", 60), ("lrc", "LRC", 60), ("ttml", "TTML", 60),
@@ -36,7 +38,11 @@ class BasePage(ttk.Frame):
         self.cfg = app.cfg
         self.songs: list = []
         self.iid_of: dict[int, str] = {}
+        self.status_of: dict[int, str] = {}
         self.busy = False
+        self._sort_col: str | None = None
+        self._sort_rev = False
+        self._sort_idx: dict[str, int] = {}
 
     def log(self, msg: str):
         self.app.log(msg)
@@ -47,8 +53,10 @@ class BasePage(ttk.Frame):
         wrap.pack(fill="both", expand=True, pady=(4, 4))
         tree = ttk.Treeview(wrap, columns=[c[0] for c in cols], show="headings",
                             selectmode="extended")
-        for key, label, width in cols:
-            tree.heading(key, text=label)
+        for idx, (key, label, width) in enumerate(cols):
+            tree.heading(key, text=label,
+                         command=lambda k=key, i=idx: self._sort_by(k, i))
+            self._sort_idx[key] = idx
             tree.column(key, width=width, anchor="w" if key in ("title", "artist", "album", "state")
                         else "center", stretch=key in ("title", "artist", "album", "state"))
         vs = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
@@ -60,12 +68,26 @@ class BasePage(ttk.Frame):
         tree.tag_configure("fail", background="#fff3e0")
         return tree
 
+    def _sort_by(self, key: str, _idx: int):
+        if self._sort_col == key:
+            self._sort_rev = not self._sort_rev
+        else:
+            self._sort_col, self._sort_rev = key, False
+        self.refresh()
+
     def fill_tree(self, rows: list[tuple]) -> None:
+        selected = {id(s) for s in self.songs
+                    if self.iid_of.get(id(s)) in set(self.tree.selection())}
+        if self._sort_col in self._sort_idx:
+            i = self._sort_idx[self._sort_col]
+            rows = sorted(rows, key=lambda r: str(r[1][i]), reverse=self._sort_rev)
         self.tree.delete(*self.tree.get_children())
         self.iid_of.clear()
         for song, values in rows:
             iid = self.tree.insert("", "end", values=values)
             self.iid_of[id(song)] = iid
+            if id(song) in selected:
+                self.tree.selection_add(iid)
 
     def selected(self) -> list:
         iids = set(self.tree.selection())
@@ -75,7 +97,26 @@ class BasePage(ttk.Frame):
                 out.append(s)
         return out
 
+    def select_visible(self):
+        for s in self.songs:
+            iid = self.iid_of.get(id(s))
+            if iid and self.tree.exists(iid):
+                self.tree.selection_add(iid)
+
+    def select_none(self):
+        self.tree.selection_remove(*self.tree.selection())
+
+    def invert(self):
+        cur = set(self.tree.selection())
+        for iid in self.tree.get_children():
+            if iid in cur:
+                self.tree.selection_remove(iid)
+            else:
+                self.tree.selection_add(iid)
+
     def set_row(self, song, values: tuple, tag: str = ""):
+        self.status_of[id(song)] = tag or "done"
+
         def _do():
             iid = self.iid_of.get(id(song))
             if not iid:
@@ -190,23 +231,14 @@ class LyricsPage(BasePage):
         self.count_var = tk.StringVar(value="未扫描")
         ttk.Label(bar, textvariable=self.count_var).pack(side="left", padx=8)
 
+        self.filters = FilterBar(self, "lyrics", self.refresh)
+        self.filters.pack(fill="x", pady=4)
         fbar = ttk.Frame(self)
-        fbar.pack(fill="x", pady=4)
-        self.f_missing = tk.BooleanVar(value=True)
-        self.f_have = tk.BooleanVar(value=True)
-        self.f_lrc_yes = tk.BooleanVar(value=True)
-        self.f_lrc_no = tk.BooleanVar(value=True)
-        for text, var in (("缺 TTML", self.f_missing), ("有 TTML", self.f_have),
-                          ("有 LRC", self.f_lrc_yes), ("无 LRC", self.f_lrc_no)):
-            ttk.Checkbutton(fbar, text=text, variable=var, command=self.refresh).pack(side="left")
-        ttk.Label(fbar, text="关键字").pack(side="left", padx=(12, 2))
-        self.kw = tk.StringVar()
-        e = ttk.Entry(fbar, textvariable=self.kw, width=20)
-        e.pack(side="left")
-        e.bind("<KeyRelease>", lambda _e: self.refresh())
-        ttk.Button(fbar, text="全选", command=lambda: self.tree.selection_set(self.tree.get_children())).pack(
-            side="left", padx=(10, 2))
-        ttk.Button(fbar, text="只选缺 TTML", command=self.select_missing).pack(side="left")
+        fbar.pack(fill="x", pady=(0, 4))
+        ttk.Button(fbar, text="全选可见", command=self.select_visible).pack(side="left")
+        ttk.Button(fbar, text="全不选", command=self.select_none).pack(side="left", padx=4)
+        ttk.Button(fbar, text="反选", command=self.invert).pack(side="left", padx=4)
+        ttk.Button(fbar, text="只选缺 TTML", command=self.select_missing).pack(side="left", padx=4)
 
         self.tree = self.make_tree(self, "lyrics")
 
@@ -280,23 +312,8 @@ class LyricsPage(BasePage):
         self.log(f"扫描完成：{len(songs)} 首")
 
     def _visible(self):
-        kw = self.kw.get().strip().lower()
-        miss, have = self.f_missing.get(), self.f_have.get()
-        ly, ln = self.f_lrc_yes.get(), self.f_lrc_no.get()
-        out = []
-        for s in self.songs:
-            has_ttml = bool(s.ttml and s.ttml.exists())
-            if miss or have:
-                if not ((miss and not has_ttml) or (have and has_ttml)):
-                    continue
-            if ly or ln:
-                has_lrc = bool(s.lrc and s.lrc.exists())
-                if not ((ly and has_lrc) or (ln and not has_lrc)):
-                    continue
-            if kw and kw not in (s.title + " " + s.artist).lower():
-                continue
-            out.append(s)
-        return out
+        return [s for s in self.songs
+                if self.filters.match(s, self.status_of.get(id(s), ""))]
 
     def refresh(self):
         rows = []
@@ -311,7 +328,7 @@ class LyricsPage(BasePage):
 
     def select_missing(self):
         self.tree.selection_remove(*self.tree.selection())
-        for s in self.songs:
+        for s in self._visible():
             iid = self.iid_of.get(id(s))
             if iid and not (s.ttml and s.ttml.exists()):
                 self.tree.selection_add(iid)
@@ -336,6 +353,7 @@ class LyricsPage(BasePage):
         if not songs:
             messagebox.showinfo("提示", "没有可处理的歌")
             return
+        self.app.conflict_decisions = {}
         self._apply_opts()
         sources = self._enabled_sources()
         confirm = self.var_confirm.get()
@@ -388,7 +406,9 @@ class LyricsPage(BasePage):
                     written = L.write_lyrics(
                         song, self.app.cfg, ttml_e, lrc_e, log=self.log,
                         enabled=flags or None,
-                        translate=bool(flags.get("translate", True)))
+                        translate=bool(flags.get("translate", True)),
+                        overrides=result.get("edited"),
+                        decisions=getattr(self.app, "conflict_decisions", None))
                     status = (f"{ttml_e.source if ttml_e else '-'} / "
                               f"{lrc_e.source if lrc_e else '-'}")
                     self.log(f"    ✓ {status} → "
@@ -400,7 +420,8 @@ class LyricsPage(BasePage):
                 status = (status + " 封面无候选").strip()
             else:
                 actions.apply_cover(song, self.app.cfg, self.app.http,
-                                    log=self.log, entries=entries)
+                                    log=self.log, entries=entries,
+                                    decisions=getattr(self.app, "conflict_decisions", None))
                 status = (status + " +封面").strip()
         if also_meta:
             fields = bundle.get("meta") or []
@@ -422,6 +443,7 @@ class LyricsPage(BasePage):
             return
         if not self.begin_task("换候选"):
             return
+        self.app.conflict_decisions = {}
         song = songs[0]
         self.app.async_run(
             lambda: L.collect(song, self.app.cfg, http=self.app.http,
@@ -442,7 +464,9 @@ class LyricsPage(BasePage):
         flags = result.get("write") or {}
         written = L.write_lyrics(song, self.app.cfg, ttml_e, lrc_e,
                                  log=self.log, force=True, enabled=flags or None,
-                                 translate=bool(flags.get("translate", True)))
+                                 translate=bool(flags.get("translate", True)),
+                                 overrides=result.get("edited"),
+                                 decisions=getattr(self.app, "conflict_decisions", None))
         self.log("已写入：" + ", ".join(str(p) for p in written))
         self.refresh()
 
@@ -465,16 +489,13 @@ class CoverPage(BasePage):
         self.count_var = tk.StringVar(value="未扫描")
         ttk.Label(bar, textvariable=self.count_var).pack(side="left", padx=8)
 
+        self.filters = FilterBar(self, "cover", self.refresh)
+        self.filters.pack(fill="x", pady=4)
         fbar = ttk.Frame(self)
-        fbar.pack(fill="x", pady=4)
-        self.only_missing = tk.BooleanVar(value=True)
-        ttk.Checkbutton(fbar, text="只处理没有封面的（LX 下载的歌）", variable=self.only_missing,
-                        command=self.refresh).pack(side="left")
-        self.kw = tk.StringVar()
-        ttk.Label(fbar, text="关键字").pack(side="left", padx=(16, 2))
-        e = ttk.Entry(fbar, textvariable=self.kw, width=20)
-        e.pack(side="left")
-        e.bind("<KeyRelease>", lambda _e: self.refresh())
+        fbar.pack(fill="x", pady=(0, 4))
+        ttk.Button(fbar, text="全选可见", command=self.select_visible).pack(side="left")
+        ttk.Button(fbar, text="全不选", command=self.select_none).pack(side="left", padx=4)
+        ttk.Button(fbar, text="反选", command=self.invert).pack(side="left", padx=4)
         self.var_file = tk.BooleanVar(
             value=bool((self.cfg.get("behavior") or {}).get("cover_file", False)))
         ttk.Checkbutton(fbar, text="同时写封面文件（平铺目录用 <歌名>.cover.jpg）",
@@ -515,23 +536,19 @@ class CoverPage(BasePage):
         self.log(f"扫描完成：{len(songs)} 首（无封面 {sum(1 for s in songs if not COV.has_cover(s.audio))}）")
 
     def refresh(self):
-        kw = self.kw.get().strip().lower()
         rows = []
-        for s in self.songs:
+        for s in self._visible_songs():
             has = COV.has_cover(s.audio)
-            if self.only_missing.get() and has:
-                continue
-            if kw and kw not in (s.title + " " + s.artist).lower():
-                continue
             rows.append((s, (s.title, s.artist, "有" if has else "无", "")))
         self.fill_tree(rows)
-        self.count_var.set(f"{len(rows)} 首")
+        self.count_var.set(f"{len(rows)} / {len(self.songs)} 首")
 
     def start(self, interactive: bool):
         songs = self.selected() or self._visible_songs()
         if not songs:
             messagebox.showinfo("提示", "没有可处理的歌")
             return
+        self.app.conflict_decisions = {}
         auto = self.var_auto.get()
         also_file = self.var_file.get()
         cfg = self.app.cfg
@@ -547,7 +564,7 @@ class CoverPage(BasePage):
 
     def _visible_songs(self):
         return [s for s in self.songs
-                if (not self.only_missing.get() or not COV.has_cover(s.audio))]
+                if self.filters.match(s, self.status_of.get(id(s), ""), COV.has_cover)]
 
     def cleanup_covers(self):
         root = Path(self.root_var.get())
@@ -590,7 +607,11 @@ class CoverPage(BasePage):
             picks = result.get("picks") or {}
         ok, msg = COV.apply_cover_pick(song, columns, picks.get("cover") or {},
                                        self.app.cfg, self.app.http,
-                                       also_file=also_file, log=self.log)
+                                       also_file=also_file, log=self.log,
+                                       decision=actions.cover_decision(
+                                           song, self.app.cfg,
+                                           getattr(self.app, "conflict_decisions", None),
+                                           False, log=self.log))
         self.log("    " + msg)
         tag = "done" if ok else "fail"
         self.set_row(song, (song.title, song.artist,
@@ -618,19 +639,16 @@ class MetaPage(BasePage):
         self.count_var = tk.StringVar(value="未扫描")
         ttk.Label(bar, textvariable=self.count_var).pack(side="left", padx=8)
 
+        self.filters = FilterBar(self, "meta", self.refresh)
+        self.filters.pack(fill="x", pady=4)
         fbar = ttk.Frame(self)
-        fbar.pack(fill="x", pady=4)
-        self.kw = tk.StringVar()
-        ttk.Label(fbar, text="关键字").pack(side="left")
-        e = ttk.Entry(fbar, textvariable=self.kw, width=22)
-        e.pack(side="left", padx=4)
-        e.bind("<KeyRelease>", lambda _e: self.refresh())
+        fbar.pack(fill="x", pady=(0, 4))
+        ttk.Button(fbar, text="全选可见", command=self.select_visible).pack(side="left")
+        ttk.Button(fbar, text="全不选", command=self.select_none).pack(side="left", padx=4)
+        ttk.Button(fbar, text="反选", command=self.invert).pack(side="left", padx=4)
         self.var_rename = tk.BooleanVar(value=False)
         ttk.Checkbutton(fbar, text="同时重命名音频 + .lrc/.ttml", variable=self.var_rename).pack(
             side="left", padx=12)
-        self.var_only_foreign = tk.BooleanVar(value=True)
-        ttk.Checkbutton(fbar, text="只显示可能是英文/罗马音的歌", variable=self.var_only_foreign,
-                        command=self.refresh).pack(side="left")
 
         self.tree = self.make_tree(self, "meta")
 
@@ -639,6 +657,7 @@ class MetaPage(BasePage):
         ttk.Button(act, text="还原选中（逐首确认）", command=lambda: self.start(True)).pack(side="left")
         ttk.Button(act, text="批量应用默认", command=lambda: self.start(False)).pack(side="left", padx=6)
         ttk.Button(act, text="回滚选中", command=self.rollback).pack(side="left", padx=6)
+        ttk.Button(act, text="检查格式", command=self.check_formats).pack(side="left", padx=6)
         self.pbar = ttk.Progressbar(act, mode="determinate", length=240)
         self.pbar.pack(side="right")
 
@@ -670,24 +689,20 @@ class MetaPage(BasePage):
         self.log(f"扫描完成：{len(songs)} 首")
 
     def refresh(self):
-        kw = self.kw.get().strip().lower()
         rows = []
-        for s in self.songs:
-            if kw and kw not in (s.title + " " + s.artist + " " + (s.album or "")).lower():
-                continue
-            if self.var_only_foreign.get() and not (not META.looks_native(s.title)):
-                continue
+        for s in self._visible_songs():
             tags = META.read_full_tags(s.audio)
             rows.append((s, (s.title, s.artist, s.album, tags.get("date", ""),
                              "有" if COV.has_cover(s.audio) else "无", "")))
         self.fill_tree(rows)
-        self.count_var.set(f"{len(rows)} 首")
+        self.count_var.set(f"{len(rows)} / {len(self.songs)} 首")
 
     def start(self, interactive: bool):
         songs = self.selected() or self._visible_songs()
         if not songs:
             messagebox.showinfo("提示", "没有可处理的歌")
             return
+        self.app.conflict_decisions = {}
         rename = self.var_rename.get()
         cfg = self.app.cfg
         http = self.app.http
@@ -702,10 +717,8 @@ class MetaPage(BasePage):
         self.start_pipeline(songs, retrieve, process, "批量还原元数据")
 
     def _visible_songs(self):
-        kw = self.kw.get().strip().lower()
         return [s for s in self.songs
-                if (not kw or kw in (s.title + s.artist).lower())
-                and (not self.var_only_foreign.get() or not META.looks_native(s.title))]
+                if self.filters.match(s, self.status_of.get(id(s), ""))]
 
     def _process_meta(self, song, fields, interactive, rename):
         fields = fields or []
@@ -728,11 +741,44 @@ class MetaPage(BasePage):
         if not picked:
             self.log("    没有勾选字段")
             return
+        cover_decision = "over"
+        if (picked.get("cover") or {}).get("value"):
+            cover_decision = actions.cover_decision(
+                song, self.app.cfg,
+                getattr(self.app, "conflict_decisions", None),
+                False, log=self.log)
         for line in META.apply_fields(song, picked, self.app.cfg,
-                                      rename=rename, log=self.log):
+                                      rename=rename, log=self.log,
+                                      cover_decision=cover_decision):
             self.log("    " + line)
         self.set_row(song, (song.title, song.artist, song.album, "", "", "已更新"), "done")
 
+
+    def check_formats(self):
+        """检查元数据/封面/文件名格式（只报告，不改）。"""
+        from musiclib import checkmeta as CM
+
+        songs = self.selected() or self._visible_songs()
+        if not songs:
+            messagebox.showinfo("检查格式", "没有可检查的歌")
+            return
+        bad = 0
+        for s in songs:
+            r = CM.check_file(Path(s.audio))
+            if r["errors"] or r["warnings"]:
+                bad += 1
+                self.log(f"  {Path(s.audio).name}: err={r['errors']} warn={r['warnings']}")
+                for i in r["issues"]:
+                    self.log(f"    [{i['level']}] {i['field']}: {i['msg']}")
+                tag = "fail" if r["errors"] else "warn"
+            else:
+                self.log(f"  {Path(s.audio).name}: 正常")
+                tag = "done"
+            iid = self.iid_of.get(id(s))
+            vals = self.tree.item(iid, "values") if iid else ()
+            if vals:
+                self.set_row(s, tuple(vals), tag)
+        self.log(f"检查完成：{bad}/{len(songs)} 个需要处理")
 
     def rollback(self):
         songs = self.selected()

@@ -94,6 +94,8 @@ def build_lyrics_job(song, entries, cfg: dict) -> dict:
         "write_defaults": {"ttml": bool(beh.get("write_ttml", True)),
                            "lrc": bool(beh.get("write_lrc", True)),
                            "translate": bool(beh.get("write_translate", True))},
+        "translate_source": next((getattr(e, "trans_source", "") or ""
+                                  for e in entries if getattr(e, "trans_source", "")), ""),
         "defaults": (lambda td: {"ttml": td,
                                  "lrc": _default("lrc", prefer=td.get("source", ""))})(_default("ttml")),
         "lazy": (cfg.get("behavior") or {}).get("lazy", "first"),

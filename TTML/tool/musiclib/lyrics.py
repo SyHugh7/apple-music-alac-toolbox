@@ -47,6 +47,7 @@ class LyricCandidate:
     lines: list = field(default_factory=list)
     timing: str = ""
     warning: str = ""
+    trans_source: str = ""
 
     @property
     def id(self) -> str:
@@ -155,8 +156,11 @@ def collect(song, cfg: dict | None = None, http: Http | None = None,
     if alias:
         log(f"    使用手动关键词：{alias}")
     trans: list[tuple[float, str]] = []
+    trans_src = ""
     try:
-        trans = T.fetch_existing(song, log) or T.fetch_netease(song, cfg, http, log)
+        trans, trans_src = T.fetch(song, cfg, http, log)
+        if trans_src:
+            log(f"    [翻译] 使用来源：{trans_src}（{len(trans)} 行）")
     except Exception as e:                          # noqa: BLE001
         log(f"    [翻译] 失败: {e}")
     entries: list[LyricCandidate] = []
@@ -182,6 +186,8 @@ def collect(song, cfg: dict | None = None, http: Http | None = None,
         uniq.append(e)
     # 列顺序 = 源优先级；同源内按分数降序
     uniq.sort(key=lambda x: (order.index(x.source) if x.source in order else 99, -x.score))
+    for e in uniq:
+        e.trans_source = trans_src
     return uniq
 
 
@@ -417,14 +423,21 @@ def _backup(path: Path, song, enabled: bool = True) -> Path | None:
 def write_lyrics(song, cfg: dict, ttml_cand: LyricCandidate | None,
                  lrc_cand: LyricCandidate | None, log=print,
                  force: bool = False, enabled: dict | None = None,
-                 translate: bool = True) -> list[Path]:
+                 translate: bool = True,
+                 overrides: dict | None = None,
+                 decisions: dict | None = None) -> list[Path]:
+    """写 .ttml/.lrc。
+
+    overrides: 确认页工作区里改过的文件本体 {"ttml": str, "lrc": str}。
+    有该 key 就直接落盘（原样，不再 normalize/附加翻译）；空串表示该格式不写。
+    decisions: 替换决策缓存（跨歌曲复用「本批全部」）。
+    """
     beh = cfg.get("behavior") or {}
     paths = cfg.get("paths") or {}
     written: list[Path] = []
+    ov = overrides or {}
     out_dir = paths.get("ttml_out") or ""
-    do_backup = bool(beh.get("backup", True))
 
-    skip = bool(beh.get("skip_existing", True)) and not force
     do_ttml = bool((enabled or {}).get("ttml", beh.get("write_ttml", True)))
     do_lrc = bool((enabled or {}).get("lrc", beh.get("write_lrc", True)))
 
@@ -435,42 +448,47 @@ def write_lyrics(song, cfg: dict, ttml_cand: LyricCandidate | None,
             return getattr(cand, kind) or ""
         return getattr(cand, kind + "_plain") or getattr(cand, kind) or ""
 
-    ttml_text = T.normalize_order(_text(ttml_cand, "ttml"))
-    lrc_text = _text(lrc_cand, "lrc")
+    if "ttml" in ov:
+        ttml_text = ov["ttml"]
+    else:
+        ttml_text = T.normalize_order(_text(ttml_cand, "ttml"))
+    lrc_text = ov["lrc"] if "lrc" in ov else _text(lrc_cand, "lrc")
+    edited = bool(ov)
 
-    if ttml_cand and ttml_text.strip() and do_ttml:
-        p = song.audio.with_suffix(".ttml")
-        if skip and p.exists():
-            log(f"    已有 {p.name}，按设置跳过")
-        else:
-            bak = _backup(p, song, do_backup)
-            if bak:
-                log(f"    旧文件备份 → {bak}")
-            p.write_text(ttml_text, encoding="utf-8")
-            written.append(p)
-        if out_dir and song.rel:
+    writes: list[tuple[str, Path, str]] = []
+    if (ttml_cand or "ttml" in ov) and ttml_text.strip() and do_ttml:
+        writes.append(("ttml", song.audio.with_suffix(".ttml"), ttml_text))
+    if (lrc_cand or "lrc" in ov) and lrc_text.strip() and do_lrc:
+        writes.append(("lrc", song.audio.with_suffix(".lrc"), lrc_text))
+
+    from . import conflict as CF
+    decisions = dict(decisions or {})
+    if force:
+        for kind, _p, _t in writes:
+            decisions[kind] = "over"
+    decisions = CF.resolve(writes, song, cfg, decisions, log=log,
+                           mode_override="always" if force else None)
+
+    for kind, p, text in writes:
+        choice = decisions.get(kind, "over")
+        go, _bak = CF.apply_decisions(p, choice, log=log)
+        if not go:
+            continue
+        p.write_text(text, encoding="utf-8")
+        written.append(p)
+        if kind == "ttml" and out_dir and song.rel:
             mirror = Path(out_dir) / Path(song.rel).with_suffix(".ttml")
             mirror.parent.mkdir(parents=True, exist_ok=True)
-            if not (skip and mirror.exists()):
-                mirror.write_text(ttml_text, encoding="utf-8")
+            mgo, _mbak = CF.apply_decisions(mirror, choice, log=log)
+            if mgo:
+                mirror.write_text(text, encoding="utf-8")
                 written.append(mirror)
 
-    if lrc_cand and lrc_text.strip() and do_lrc:
-        p = song.audio.with_suffix(".lrc")
-        if skip and p.exists():
-            log(f"    已有 {p.name}，按设置跳过")
-        else:
-            bak = _backup(p, song, do_backup)
-            if bak:
-                log(f"    旧文件备份 → {bak}")
-            p.write_text(lrc_text, encoding="utf-8")
-            written.append(p)
-
-    _report(cfg, song, ttml_cand, lrc_cand, written)
+    _report(cfg, song, ttml_cand, lrc_cand, written, edited=edited)
     return written
 
 
-def _report(cfg: dict, song, ttml_cand, lrc_cand, written) -> None:
+def _report(cfg: dict, song, ttml_cand, lrc_cand, written, edited: bool = False) -> None:
     rep = (cfg.get("behavior") or {}).get("report_dir") or ""
     if not rep:
         return
@@ -484,6 +502,7 @@ def _report(cfg: dict, song, ttml_cand, lrc_cand, written) -> None:
         "ttml_score": ttml_cand.score if ttml_cand else 0,
         "lrc_source": lrc_cand.source if lrc_cand else "",
         "lrc_score": lrc_cand.score if lrc_cand else 0,
+        "edited": edited,
         "written": [str(p) for p in written],
     }
     with (d / "lyrics-tool.jsonl").open("a", encoding="utf-8") as f:

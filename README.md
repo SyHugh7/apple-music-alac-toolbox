@@ -131,14 +131,47 @@ go build -o main.exe .
 `go.mod` 依赖 `github.com/abema/go-mp4`、`github.com/grafov/m3u8`。
 `start.bat` 默认用 `go run .`（首次会编译），预构建 `main.exe` 可加快启动。
 
-### 5. Android 模拟器
+### 5. Android 模拟器（AVD 精确配置）
 
 ```bat
 sdkmanager "platform-tools" "emulator" "system-images;android-30;default;x86_64"
 avdmanager create avd -n AppleMusic -k "system-images;android-30;default;x86_64" -d pixel
 ```
 
-AVD 建议：RAM 4G、CPU 4 核、dataPartition 4G、Graphics `auto`。
+在 Android Studio 的 **Device Manager → Edit → Additional settings** 按下面配置
+（`Default boot = Cold` 对应 `start.bat` 里的 `-no-snapshot-load`）：
+
+| 项 | 值 |
+|---|---|
+| Device | Medium Phone（1080×2400，420 dpi） |
+| System image | **API 30 (Android 11) / Android Open Source / x86_64** |
+| Default boot | **Cold** |
+| Device skin | None |
+| Camera Front / Rear | Emulated / VirtualScene |
+| Network Speed / Latency | Full / None |
+| Orientation | Portrait |
+| Internal storage | **6 GB** |
+| Expanded storage | Custom **512 MB** |
+| CPU cores | **4** |
+| Graphics acceleration | **Automatic** |
+| RAM | **4 GB** |
+| VM heap | **512 MB** |
+| Preferred ABI | **Optimal** |
+
+等价的 `%USERPROFILE%\.android\avd\AppleMusic.avd\config.ini` 关键项：
+
+```ini
+abi.type=x86_64
+image.sysdir.1=system-images\android-30\default\x86_64\
+hw.cpu.ncore=4
+hw.ramSize=4096
+vm.heapSize=512
+hw.lcd.width=1080
+hw.lcd.height=2400
+hw.lcd.density=420
+disk.dataPartition.size=6G
+hw.keyboard=yes
+```
 
 启动并安装 Apple Music（**APK 需自备**，仓库不含二进制）：
 
@@ -152,6 +185,9 @@ adb install-multiple AppleMusic-apk\base.apk ^
 
 把 3 个 split 放进 `apple-music-alac-downloader-main\AppleMusic-apk\`
 （base + `split_config.mdpi` + `split_config.x86_64`），版本必须是 **3.6.0-beta**。
+
+> 仓库**不包含 APK**：Apple Music 客户端是 Apple 的版权软件，公开仓库分发有法律风险。
+> 请从自己的设备/合法渠道自备这三个 split。
 
 > **必须 API 30**。API 32 的 AOSP 镜像会在 Apple Music 主界面 `SIGILL` 闪退
 > （`libmedia.so` CFI 失败），与 root 检测无关。
@@ -304,9 +340,16 @@ cd /d D:\Music\TTML\tool
 
 ---
 
-## 六、许可证
+## 六、上游与致谢
 
-GPL-3.0，见 `LICENSE`。上游下载器原作者：Sorrow / alacleaker；
-本仓库的 AVD/frida 集成、工具链与确认页为本项目改动。
+- [Sorrow / alacleaker](https://github.com/loveyoursupport/AppleMusic-Downloader)：AVD + frida 方案与 Go 下载器的思路来源
+- [loveyoursupport/AppleMusic-Downloader](https://github.com/loveyoursupport/AppleMusic-Downloader)：另一套 Apple Music 下载实现（Python / pywidevine），接口与流程参考
+- Puyodead1 / ReiDoBregaBR：上游脚本的原始作者与界面设计
+
+本仓库的 AVD/frida 集成、多源歌词/封面/元数据工具链、确认页与格式检查为本项目改动。
+
+## 七、许可证
+
+GPL-3.0，见 `LICENSE`。
 
 再次提醒：**仅供个人备份已购音乐**，请勿分发下载内容。

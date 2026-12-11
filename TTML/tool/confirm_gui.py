@@ -115,7 +115,7 @@ class ConfirmApp:
         title = self.song.get("title") or ""
         artist = self.song.get("artist") or ""
         tk.Label(head, text=f"{title}  —  {artist}", font=("Microsoft YaHei UI", 13, "bold"),
-                 bg=pal["bg"], fg=pal["fg"], anchor="w").pack(side="left", padx=12, pady=8)
+                 bg=pal["bg"], fg=pal["fg"], anchor="w").pack(side="left", padx=12, pady=4)
         hint = ("歌词：上面选源，中间选格式，下面在「工作区」改文件（编辑会落盘）" if self.kind == "lyrics"
                 else ("封面" if self.kind == "cover" else
                       ("旧文件会按你的选择处理（每页一个文件）" if self.kind == "replace" else "元数据")))
@@ -132,8 +132,8 @@ class ConfirmApp:
             self._build_meta(body)
         elif self.kind == "lyrics":
             body.grid_columnconfigure(0, weight=1)
-            body.grid_rowconfigure(0, weight=1)
-            body.grid_rowconfigure(2, weight=1)
+            body.grid_rowconfigure(0, weight=0)   # 源列按内容高度，不再占满上半屏
+            body.grid_rowconfigure(2, weight=1)   # 剩余高度全给文件本体
             self.column_area = tk.Frame(body, bg=pal["canvas"])
             self.column_area.grid(row=0, column=0, sticky="nsew")
             self.select_bar = tk.Frame(body, bg=pal["bg"])
@@ -271,19 +271,24 @@ class ConfirmApp:
         from tkinter import ttk
 
         pal = self.pal
-        canvas = tk.Canvas(parent, highlightthickness=0, bg=pal["canvas"])
+        canvas = tk.Canvas(parent, highlightthickness=0, bg=pal["canvas"], height=200)
+        vsb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
         hsb = ttk.Scrollbar(parent, orient="horizontal", command=canvas.xview)
-        canvas.configure(xscrollcommand=hsb.set)
-        canvas.pack(side="top", fill="both", expand=True)
+        canvas.configure(xscrollcommand=hsb.set, yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
         hsb.pack(side="bottom", fill="x")
+        canvas.pack(side="top", fill="both", expand=True)
 
         inner = tk.Frame(canvas, bg=pal["canvas"])
         win = canvas.create_window((0, 0), window=inner, anchor="nw")
 
         def _on_inner(_e=None):
             canvas.configure(scrollregion=canvas.bbox("all"))
+            h = inner.winfo_reqheight()
+            if h > 1:                       # 只占卡片实际高度（150–300），多余给文件本体
+                canvas.configure(height=min(max(h + 10, 150), 300))
         def _on_canvas(e):
-            canvas.itemconfigure(win, height=e.height)
+            canvas.itemconfigure(win, width=e.width)
         inner.bind("<Configure>", _on_inner)
         canvas.bind("<Configure>", _on_canvas)
 

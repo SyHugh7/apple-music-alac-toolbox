@@ -98,8 +98,21 @@ class ConfirmApp:
                 self.cover_var.set(f"{self.cover_choice[0]}:{self.cover_choice[1]}")
         root.title(f"确认 — {self.song.get('title', '')}")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry(f"{min(1280, sw - 60)}x{min(880, sh - 80)}")
-        root.minsize(820, 560)
+        # 默认按屏幕工作区尽量大（只留任务栏/标题栏），避免内容被压缩后要手动拉窗口
+        w = min(1400, max(900, sw - 40))
+        h = min(1010, max(680, sh - 80))
+        root.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(0, (sh - h) // 2 - 24)}")
+        root.minsize(820, 600)
+        # 每次弹出都置顶并抢焦点；拿到焦点后取消 topmost，不再长期遮挡
+        try:
+            root.attributes("-topmost", True)
+            root.lift()
+            root.focus_force()
+            root.after(1500, lambda: self._drop_topmost())
+        except Exception:                            # noqa: BLE001
+            pass
+        root.bind("<Button-1>", lambda _e: self._drop_topmost(), add="+")
+        root.bind("<Key>", lambda _e: self._drop_topmost(), add="+")
         root.protocol("WM_DELETE_WINDOW", self.on_skip)
         self._build()
         self._bind_keys()
@@ -1205,6 +1218,12 @@ class ConfirmApp:
 
     def on_manual(self):
         self._finish("manual", {})
+
+    def _drop_topmost(self):
+        try:
+            self.root.attributes("-topmost", False)
+        except Exception:                            # noqa: BLE001
+            pass
 
     def _bind_keys(self):
         self.root.bind("<Return>", lambda _e: self.on_accept())

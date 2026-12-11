@@ -1,0 +1,4 @@
+# Python 工具链依赖（tkinter 为 Windows 官方 Python 自带）
+mutagen>=1.47
+Pillow>=10
+PyYAML>=6

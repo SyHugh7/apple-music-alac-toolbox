@@ -1,5 +1,8 @@
-# 只跟踪下载链与歌词工具；其余（音频库/缓存/日志/临时）全部忽略
+# 只跟踪下载链、工具与项目文档；其余（音频库/缓存/日志/临时）全部忽略
 /*
 !/.gitignore
+!/.gitattributes
+!/README.md
+!/LICENSE
 !/TTML/
 !/apple-music-alac-downloader-main/

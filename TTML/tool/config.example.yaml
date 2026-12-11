@@ -1,0 +1,50 @@
+# 复制为 config.yaml 后按本机路径修改；config.yaml 不入库。
+paths:
+  music_roots:
+  - D:\Music
+  ttml_out: D:\Music\TTML
+  media_user_token: D:\Music\media-user-token.txt
+  python: D:\Music\TTML\tool\.venv\Scripts\python.exe
+  ffmpeg: C:\ffmpeg\bin\ffmpeg.exe
+  lx_roots:
+  - D:\Music\lx.music
+  am_roots:
+  - D:\Music\Apple Music ALAC\ALAC
+
+sources:
+  lrc: [netease, qq, am, kugou]
+  ttml: [am, netease, qq, kugou, amll]
+  cover: [itunes, am, netease, qq, kugou]
+  meta: [itunes, am, netease, qq, kugou]
+
+amdl:
+  repo: D:\Music\apple-music-alac-downloader-main
+  emulator: C:\Android\Sdk\emulator\emulator.exe
+  avd_name: AppleMusic
+  port_frida: 27042
+  port_agent: 10020
+  post_py: D:\Music\TTML\tool\.venv\Scripts\python.exe
+  post_script: D:\Music\TTML\tool\post_hook.py
+  legacy_lyrics: false
+
+behavior:
+  write_lrc: true
+  write_ttml: true
+  write_translate: true
+  translate_sources: [netease, qq, am, existing]
+  confirm: always              # always | multiple | manual
+  theme: dark                  # dark | light | auto
+  lazy: first                  # first | skip_low | skip
+  lazy_min_score: 0.62
+  skip_existing: true          # 旧字段，overwrite 优先
+  overwrite: ask               # ask | always | never
+  backup: true
+  cover_backup: false
+  cover_file: false
+  proxy: ''
+  am_storefront: cn
+  am_language: zh-Hans
+  am_lyrics_language: zh-Hans
+  throttle: 1.0
+  report_dir: D:\Music\TTML\reports
+  confirm_timeout: 600

@@ -187,7 +187,16 @@ adb install-multiple AppleMusic-apk\base.apk ^
 （base + `split_config.mdpi` + `split_config.x86_64`），版本必须是 **3.6.0-beta**。
 
 > 仓库**不包含 APK**：Apple Music 客户端是 Apple 的版权软件，公开仓库分发有法律风险。
-> 请从自己的设备/合法渠道自备这三个 split。
+> 上游（[alacleaker/apple-music-alac-downloader](https://github.com/alacleaker/apple-music-alac-downloader)）
+> README 指向的下载地址：
+>
+> - Apple Music **3.6.0-beta (4)** APK：
+>   <https://www.apkmirror.com/apk/apple/apple-music/apple-music-3-6-0-beta-release/apple-music-3-6-0-beta-4-android-apk-download/>
+> - 安装 split 包用的 SAI（Split APKs Installer）：
+>   <https://f-droid.org/packages/com.aefyr.sai.fdroid/>
+>
+> 下载后把 base + `split_config.mdpi` + `split_config.x86_64` 三个文件放进本目录，
+> 用 `adb install-multiple` 或 SAI 安装。
 
 > **必须 API 30**。API 32 的 AOSP 镜像会在 Apple Music 主界面 `SIGILL` 闪退
 > （`libmedia.so` CFI 失败），与 root 检测无关。
@@ -342,9 +351,9 @@ cd /d D:\Music\TTML\tool
 
 ## 六、上游与致谢
 
-- [Sorrow / alacleaker](https://github.com/loveyoursupport/AppleMusic-Downloader)：AVD + frida 方案与 Go 下载器的思路来源
+- [alacleaker/apple-music-alac-downloader](https://github.com/alacleaker/apple-music-alac-downloader)：本仓库下载链的上游（Go + frida + AVD），APK 下载地址也来自它的 README
 - [loveyoursupport/AppleMusic-Downloader](https://github.com/loveyoursupport/AppleMusic-Downloader)：另一套 Apple Music 下载实现（Python / pywidevine），接口与流程参考
-- Puyodead1 / ReiDoBregaBR：上游脚本的原始作者与界面设计
+- [Puyodead1](https://github.com/Puyodead1) / [ReiDoBregaBR](https://github.com/ReiDoBrega)：Python 版脚本的原始作者与界面设计
 
 本仓库的 AVD/frida 集成、多源歌词/封面/元数据工具链、确认页与格式检查为本项目改动。
 
